@@ -1,0 +1,507 @@
+---
+title: "Java Generator"
+description: "Generate Java model classes from Kubernetes CustomResourceDefinition (CRD) YAML manifests using the Fabric8 Java Generator."
+---
+
+The Fabric8 Java Generator reads `CustomResourceDefinition` YAML manifests and produces strongly-typed Java classes that you can use with the Fabric8 Kubernetes client. The generated classes include spec, status, and metadata types, Jackson serialization annotations, and optional Lombok/Sundrio builder support.
+
+## How it works
+
+Given a CRD YAML file, the generator:
+
+1. Parses the `openAPIV3Schema` from each version in the CRD.
+2. Creates a Java class for each object type in the schema.
+3. Emits a top-level class extending `CustomResource<Spec, Status>` annotated with `@Group`, `@Version`, and related annotations.
+4. Writes the sources to a configurable output directory for compilation.
+
+The generated code depends on `io.fabric8:kubernetes-client` and `io.fabric8:generator-annotations` to compile and run.
+
+## Quick start
+
+<Steps>
+
+### Choose your tool
+
+<Tabs>
+  <Tab title="Maven Plugin">
+
+Add the `java-generator-maven-plugin` to your `pom.xml`. The plugin runs during the `generate-sources` phase and writes Java sources to `target/generated-sources/java/` by default.
+
+```xml
+<dependencies>
+  <dependency>
+    <groupId>io.fabric8</groupId>
+    <artifactId>kubernetes-client</artifactId>
+    <version>${kubernetes-client.version}</version>
+  </dependency>
+  <dependency>
+    <groupId>io.fabric8</groupId>
+    <artifactId>generator-annotations</artifactId>
+    <version>${kubernetes-client.version}</version>
+  </dependency>
+</dependencies>
+
+<build>
+  <plugins>
+    <plugin>
+      <groupId>io.fabric8</groupId>
+      <artifactId>java-generator-maven-plugin</artifactId>
+      <version>${kubernetes-client.version}</version>
+      <executions>
+        <execution>
+          <goals>
+            <goal>generate</goal>
+          </goals>
+        </execution>
+      </executions>
+      <configuration>
+        <!-- file or folder containing your CRD YAML/JSON files -->
+        <source>src/main/resources/kubernetes</source>
+      </configuration>
+    </plugin>
+  </plugins>
+</build>
+```
+
+  </Tab>
+  <Tab title="CLI Tool">
+
+Download the latest release of the CLI script:
+
+```bash
+export VERSION=$(wget -q -O - https://github.com/fabric8io/kubernetes-client/releases/latest \
+    --header "Accept: application/json" | jq -r '.tag_name' | cut -c 2-)
+wget https://oss.sonatype.org/content/repositories/releases/io/fabric8/java-generator-cli/$VERSION/java-generator-cli-$VERSION.sh
+chmod a+x java-generator-cli-$VERSION.sh
+./java-generator-cli-$VERSION.sh --version
+```
+
+Or run it instantly with [jbang](https://www.jbang.dev/):
+
+```bash
+jbang io.fabric8:java-generator-cli:<version>
+```
+
+  </Tab>
+  <Tab title="Gradle Plugin">
+
+Apply the Gradle plugin in your `build.gradle`:
+
+```groovy
+plugins {
+    id 'io.fabric8.java-generator' version "${kubernetesClientVersion}"
+}
+
+dependencies {
+    implementation "io.fabric8:kubernetes-client:${kubernetesClientVersion}"
+    implementation "io.fabric8:generator-annotations:${kubernetesClientVersion}"
+}
+
+javaGen {
+    source = file('src/main/resources/kubernetes')
+}
+```
+
+Run the generation task:
+
+```bash
+gradle crd2Java
+```
+
+  </Tab>
+</Tabs>
+
+### Place your CRD YAML
+
+Create the source directory and add your CRD YAML files. For example, `src/main/resources/kubernetes/example-crd.yaml`:
+
+```yaml
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: examples.org.example
+spec:
+  group: org.example
+  names:
+    kind: Example
+    plural: examples
+    singular: example
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec:
+            type: object
+            description: ExampleSpec defines the desired state of an Example resource.
+            properties:
+              image:
+                type: string
+                description: Container image to run.
+              replicas:
+                type: integer
+                description: Number of desired pod replicas.
+          status:
+            type: object
+            description: ExampleStatus reflects the observed state of an Example resource.
+            properties:
+              ready:
+                type: boolean
+              message:
+                type: string
+    subresources:
+      status: {}
+```
+
+### Generate Java sources
+
+<Tabs>
+  <Tab title="Maven Plugin">
+
+```bash
+mvn generate-sources
+```
+
+  </Tab>
+  <Tab title="CLI Tool">
+
+```bash
+./java-generator-cli-<version>.sh \
+    --source src/main/resources/kubernetes/ \
+    --target target/generated-sources/java/
+```
+
+  </Tab>
+  <Tab title="Gradle Plugin">
+
+```bash
+gradle crd2Java
+```
+
+  </Tab>
+</Tabs>
+
+### Examine the generated classes
+
+The generator produces a class for each object in the schema. For the CRD above you will find:
+
+**`org/example/v1alpha1/Example.java`** — the top-level custom resource class:
+
+```java
+@Version("v1alpha1")
+@Group("org.example")
+@Singular("example")
+@Plural("examples")
+public class Example
+    extends CustomResource<ExampleSpec, ExampleStatus>
+    implements Namespaced {
+}
+```
+
+**`org/example/v1alpha1/ExampleSpec.java`** — the spec class:
+
+```java
+@JsonDeserialize(using = com.fasterxml.jackson.databind.JsonDeserializer.None.class)
+@JsonInclude(JsonInclude.Include.NON_NULL)
+@JsonPropertyOrder({"image", "replicas"})
+public class ExampleSpec implements KubernetesResource {
+
+    /**
+     * Container image to run.
+     */
+    @JsonProperty("image")
+    private String image;
+
+    /**
+     * Number of desired pod replicas.
+     */
+    @JsonProperty("replicas")
+    private Integer replicas;
+
+    // getters and setters ...
+}
+```
+
+**`org/example/v1alpha1/ExampleStatus.java`** — the status class:
+
+```java
+@JsonDeserialize(using = com.fasterxml.jackson.databind.JsonDeserializer.None.class)
+@JsonInclude(JsonInclude.Include.NON_NULL)
+@JsonPropertyOrder({"message", "ready"})
+public class ExampleStatus implements KubernetesResource {
+
+    @JsonProperty("message")
+    private String message;
+
+    @JsonProperty("ready")
+    private Boolean ready;
+
+    // getters and setters ...
+}
+```
+
+### Use the generated classes with the client
+
+```java
+KubernetesClient client = new KubernetesClientBuilder().build();
+
+// Create
+Example example = new Example();
+example.setMetadata(new ObjectMetaBuilder().withName("my-example").build());
+ExampleSpec spec = new ExampleSpec();
+spec.setImage("nginx:latest");
+spec.setReplicas(3);
+example.setSpec(spec);
+
+client.resources(Example.class)
+      .inNamespace("default")
+      .create(example);
+
+// List
+client.resources(Example.class)
+      .inNamespace("default")
+      .list()
+      .getItems()
+      .forEach(e -> System.out.println(e.getMetadata().getName()));
+```
+
+</Steps>
+
+## Builder support with `extraAnnotations`
+
+When `extraAnnotations` (Maven/Gradle) or `--add-extra-annotations` (CLI) is enabled, the generator adds `@Buildable` (Sundrio) and Lombok annotations to all generated classes. Sundrio's annotation processor then generates `Builder` and `Fluent` classes at compile time, giving you a fluent builder API.
+
+### Enable in Maven
+
+```xml
+<dependencies>
+  <!-- existing dependencies -->
+  <dependency>
+    <groupId>io.sundr</groupId>
+    <artifactId>builder-annotations</artifactId>
+    <version>${sundrio.version}</version>
+    <scope>provided</scope>
+  </dependency>
+  <dependency>
+    <groupId>org.projectlombok</groupId>
+    <artifactId>lombok</artifactId>
+    <version>${lombok.version}</version>
+    <scope>provided</scope>
+  </dependency>
+</dependencies>
+
+<build>
+  <plugins>
+    <plugin>
+      <groupId>io.fabric8</groupId>
+      <artifactId>java-generator-maven-plugin</artifactId>
+      <version>${kubernetes-client.version}</version>
+      <executions>
+        <execution>
+          <goals><goal>generate</goal></goals>
+        </execution>
+      </executions>
+      <configuration>
+        <source>src/main/resources/kubernetes</source>
+        <extraAnnotations>true</extraAnnotations>
+      </configuration>
+    </plugin>
+    <!-- Required: annotation processor must be explicit -->
+    <plugin>
+      <groupId>org.apache.maven.plugins</groupId>
+      <artifactId>maven-compiler-plugin</artifactId>
+      <configuration>
+        <annotationProcessorPaths>
+          <path>
+            <groupId>io.sundr</groupId>
+            <artifactId>builder-annotations</artifactId>
+            <version>${sundrio.version}</version>
+          </path>
+          <path>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <version>${lombok.version}</version>
+          </path>
+        </annotationProcessorPaths>
+      </configuration>
+    </plugin>
+  </plugins>
+</build>
+```
+
+### Enable in Gradle
+
+```groovy
+dependencies {
+    annotationProcessor "io.sundr:builder-annotations:${sundrioVersion}"
+    compileOnly         "io.sundr:builder-annotations:${sundrioVersion}"
+    compileOnly         "org.projectlombok:lombok:${lombokVersion}"
+}
+
+javaGen {
+    source = file('src/main/resources/kubernetes')
+    extraAnnotations = true
+}
+```
+
+### Enable with the CLI
+
+```bash
+./java-generator-cli-<version>.sh \
+    --source src/main/resources/kubernetes/ \
+    --target target/generated-sources/java/ \
+    --add-extra-annotations
+```
+
+<Warning>
+Starting with JDK 23, `javac` no longer auto-discovers annotation processors from the classpath ([JEP 611](https://openjdk.org/jeps/611)). You **must** list `builder-annotations` explicitly in `annotationProcessorPaths` (Maven) or the `annotationProcessor` configuration (Gradle), regardless of JDK version, whenever `annotationProcessorPaths` is configured in your build.
+</Warning>
+
+With builders enabled, you can write:
+
+```java
+ExampleSpec spec = new ExampleSpecBuilder()
+    .withImage("nginx:latest")
+    .withReplicas(3)
+    .build();
+```
+
+## CLI reference
+
+```
+Usage: java-gen [-hV] [-add-extra-annotations] [-always-preserve-unknown]
+                [-enum-uppercase]
+                [-s=<source>] -t=<target>
+                [-u=<urls>]... [-dt=<downloadTarget>]
+                [-existing-java-types=<String=String>]...
+                [-files-suffixes=<filesSuffixes>]...
+                [-package-overrides=<String=String>]...
+                [-deserialization-datetime-format=<format>]
+                [-serialization-datetime-format=<format>]
+```
+
+| Flag | Description |
+|---|---|
+| `-s`, `--source` | File or directory containing CRD YAML/JSON manifests |
+| `-t`, `--target` | Output directory for generated Java sources |
+| `-u`, `--urls` | Remote URLs to download CRD manifests from |
+| `-dt`, `--download-target` | Local folder to cache downloaded CRDs |
+| `--add-extra-annotations` | Add Sundrio `@Buildable` and Lombok annotations |
+| `--always-preserve-unknown` | Emit an `additionalProperties` field on every generated class |
+| `--enum-uppercase` | Convert enum value names to uppercase |
+| `--existing-java-types` | Map a generated type to an existing Java class (avoids re-generating it) |
+| `--package-overrides` | Substitute parts of generated package names |
+| `--files-suffixes` | Only process files with the given suffix(es) |
+| `--deserialization-datetime-format` | Custom format for `date-time` deserialization |
+| `--serialization-datetime-format` | Custom format for `date-time` serialization |
+
+## Maven plugin configuration reference
+
+| Parameter | Default | Description |
+|---|---|---|
+| `source` | *(required)* | Input file or directory with CRD YAML/JSON files |
+| `target` | `${basedir}/target/generated-sources/java` | Output directory for generated sources |
+| `urls` | *(none)* | Remote URLs to download CRD manifests from |
+| `downloadTarget` | `${basedir}/target/manifests` | Cache directory for downloaded CRDs |
+| `extraAnnotations` | `false` | Generate Sundrio `@Buildable` and Lombok annotations |
+| `alwaysPreserveUnknown` | `false` | Emit `additionalProperties` on every generated class |
+| `enumUppercase` | `false` | Uppercase enum value names |
+| `existingJavaTypes` | *(none)* | Map fully-qualified generated types to existing Java types |
+| `packageOverrides` | *(none)* | Substitute package name segments |
+| `filesSuffixes` | *(none)* | Only process files with these suffixes |
+| `datetimeDeserializationFormat` | *(none)* | Custom `date-time` deserialization format |
+| `datetimeSerializationFormat` | *(none)* | Custom `date-time` serialization format |
+| `generatedAnnotations` | `false` | Emit `@javax.annotation.processing.Generated` on generated sources |
+
+## Advanced usage
+
+### Downloading CRDs from a URL
+
+Generate directly from a remote CRD URL without saving it locally first:
+
+<Tabs>
+  <Tab title="Maven Plugin">
+
+```xml
+<configuration>
+  <urls>
+    <url>https://github.com/cert-manager/cert-manager/releases/download/v1.14.0/cert-manager.crds.yaml</url>
+  </urls>
+  <target>target/generated-sources/java</target>
+</configuration>
+```
+
+  </Tab>
+  <Tab title="CLI Tool">
+
+```bash
+./java-generator-cli-<version>.sh \
+    --urls https://github.com/cert-manager/cert-manager/releases/download/v1.14.0/cert-manager.crds.yaml \
+    --target target/generated-sources/java/
+```
+
+  </Tab>
+</Tabs>
+
+### Reusing existing Java types
+
+If a generated type would duplicate an existing class in your codebase or a library dependency, map it away:
+
+```xml
+<configuration>
+  <source>src/main/resources/kubernetes</source>
+  <existingJavaTypes>
+    <existingJavaType>
+      io.example.generated.SomeType=io.example.existing.SomeType
+    </existingJavaType>
+  </existingJavaTypes>
+</configuration>
+```
+
+### Preserving unknown fields
+
+By default, unknown fields in YAML are ignored during deserialization. Use `--always-preserve-unknown` / `alwaysPreserveUnknown` to emit an `additionalProperties` map on every generated class, which passes unknown fields through:
+
+```xml
+<configuration>
+  <source>src/main/resources/kubernetes</source>
+  <alwaysPreserveUnknown>true</alwaysPreserveUnknown>
+</configuration>
+```
+
+### Package name overrides
+
+If the CRD group (e.g. `org.example`) produces a package name you want to change, use `packageOverrides`:
+
+```xml
+<configuration>
+  <packageOverrides>
+    <packageOverride>org.example=com.mycompany.example</packageOverride>
+  </packageOverrides>
+</configuration>
+```
+
+## Generated class structure
+
+For a CRD named `examples.org.example` at version `v1alpha1`, the generator creates the following package layout:
+
+```
+org/
+└── example/
+    └── v1alpha1/
+        ├── Example.java         # extends CustomResource<ExampleSpec, ExampleStatus>
+        ├── ExampleSpec.java     # spec POJO
+        └── ExampleStatus.java  # status POJO
+```
+
+The package name is derived from the CRD's `spec.group` field by reversing the domain labels, then appending the version. The group `org.example` becomes the package `org.example`, and with version `v1alpha1` the full package is `org.example.v1alpha1`.
+
+Nested object schemas produce nested inner classes or separate top-level classes depending on complexity. Enums defined as string schemas with an `enum` constraint are generated as Java `enum` types with a `getValue()` method for the raw string value.
+
+<Note>
+The Java Generator uses `CRGeneratorRunner.groupToPackage()` to derive the Java package from the CRD group. The group `test.org` is reversed to `org.test` as the base package.
+</Note>

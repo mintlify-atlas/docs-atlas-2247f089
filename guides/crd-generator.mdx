@@ -1,0 +1,539 @@
+---
+title: "CRD Generator"
+description: "Generate Kubernetes CustomResourceDefinition YAML manifests from annotated Java classes using the Fabric8 CRD Generator."
+---
+
+The Fabric8 CRD Generator inspects compiled Java classes that extend `CustomResource` and emits the corresponding `CustomResourceDefinition` (CRD) YAML files. This eliminates hand-authoring CRD manifests and keeps your Java model and Kubernetes schema in sync automatically.
+
+<Note>
+The older annotation processing tool (APT) — `io.fabric8:crd-generator-apt` — and its API (`io.fabric8:crd-generator-api`) are **deprecated** as of Fabric8 7.0.0. Use the Maven plugin or CLI tool described on this page, which are backed by the new `io.fabric8:crd-generator-api-v2`. The same Java annotations work with both v1 and v2, so no code changes are required — only the tooling changes. See the [migration guide](#migrating-from-apt-v1) below.
+</Note>
+
+## How it works
+
+The generator scans your compiled classes for any class that:
+
+- Implements `io.fabric8.kubernetes.api.model.HasMetadata` (which `CustomResource` does)
+- Is annotated with `@Group` and `@Version`
+
+It then introspects the generic type parameters of `CustomResource<Spec, Status>` to build an OpenAPI v3 schema and writes the result as a `CustomResourceDefinition` YAML file.
+
+## Quick start
+
+<Steps>
+
+### Add the Maven plugin
+
+Add `crd-generator-maven-plugin` to your `pom.xml`. The plugin hooks into the `compile` lifecycle phase and writes CRD files to `target/classes/META-INF/fabric8/` by default.
+
+<CodeGroup>
+
+```xml Maven (pom.xml)
+<build>
+  <plugins>
+    <plugin>
+      <groupId>io.fabric8</groupId>
+      <artifactId>crd-generator-maven-plugin</artifactId>
+      <version>${fabric8.kubernetes-client.version}</version>
+      <executions>
+        <execution>
+          <goals>
+            <goal>generate</goal>
+          </goals>
+        </execution>
+      </executions>
+    </plugin>
+  </plugins>
+</build>
+```
+
+```kotlin Gradle (build.gradle.kts)
+import io.fabric8.crdv2.generator.CRDGenerationInfo
+import io.fabric8.crdv2.generator.CRDGenerator
+import io.fabric8.crd.generator.collector.CustomResourceCollector
+import java.nio.file.Files
+
+buildscript {
+    repositories { mavenCentral() }
+    dependencies {
+        classpath("io.fabric8:crd-generator-api-v2:7.0.0")
+        classpath("io.fabric8:crd-generator-collector:7.0.0")
+    }
+}
+
+tasks.register("generateCrds") {
+    description = "Generate CRDs from compiled custom resource classes"
+    group = "crd"
+
+    val sourceSet = project.sourceSets["main"]
+    val compileClasspathElements = sourceSet.compileClasspath.map { it.absolutePath }
+    val outputClassesDirs = sourceSet.output.classesDirs
+    val outputClasspathElements = outputClassesDirs.map { it.absolutePath }
+    val classpathElements = listOf(outputClasspathElements, compileClasspathElements).flatten()
+    val filesToScan = listOf(outputClassesDirs).flatten()
+    val outputDir = sourceSet.output.resourcesDir
+
+    doLast {
+        Files.createDirectories(outputDir!!.toPath())
+        val collector = CustomResourceCollector()
+            .withParentClassLoader(Thread.currentThread().contextClassLoader)
+            .withClasspathElements(classpathElements)
+            .withFilesToScan(filesToScan)
+        val crdGenerator = CRDGenerator()
+            .customResourceClasses(collector.findCustomResourceClasses())
+            .inOutputDir(outputDir)
+        val info: CRDGenerationInfo = crdGenerator.detailedGenerate()
+        info.crdDetailsPerNameAndVersion.forEach { (name, versions) ->
+            println("Generated CRD $name:")
+            versions.forEach { (v, i) -> println("  $v -> ${i.filePath}") }
+        }
+    }
+}
+
+tasks.named("classes") { finalizedBy("generateCrds") }
+```
+
+</CodeGroup>
+
+<Note>
+A dedicated Gradle plugin is not yet available. The Kotlin DSL build-script approach above uses `crd-generator-api-v2` and `crd-generator-collector` directly as buildscript dependencies.
+</Note>
+
+### Define your Custom Resource class
+
+Create a Java class that extends `CustomResource<Spec, Status>`. Annotate it with `@Group` and `@Version` so the generator knows which Kubernetes API group and version to use.
+
+```java
+import io.fabric8.kubernetes.client.CustomResource;
+import io.fabric8.kubernetes.model.annotation.Group;
+import io.fabric8.kubernetes.model.annotation.Version;
+import io.fabric8.kubernetes.api.model.Namespaced;
+import io.fabric8.crd.generator.annotation.PrinterColumn;
+import io.fabric8.generator.annotation.Required;
+
+@Group("org.example")
+@Version("v1alpha1")
+@ShortNames("ex")
+public class Example extends CustomResource<ExampleSpec, ExampleStatus>
+    implements Namespaced {}
+
+public class ExampleSpec {
+    @Required
+    String image;
+
+    @PrinterColumn(name = "IMAGE")
+    String getImage() { return image; }
+
+    Integer replicas;
+}
+
+public class ExampleStatus {
+    boolean ready;
+    String message;
+}
+```
+
+### Run the build
+
+```bash
+mvn compile
+```
+
+This produces two files (one per supported CRD API version):
+
+```
+target/classes/META-INF/fabric8/examples.org.example-v1.yml
+target/classes/META-INF/fabric8/examples.org.example-v1beta1.yml
+```
+
+File names follow the pattern `<plural>.<group>-<crd-spec-version>.yml`.
+
+### Inspect the generated CRD
+
+```yaml
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: examples.org.example
+spec:
+  group: org.example
+  names:
+    kind: Example
+    plural: examples
+    shortNames:
+    - ex
+    singular: example
+  scope: Namespaced
+  versions:
+  - name: v1alpha1
+    additionalPrinterColumns:
+    - jsonPath: .spec.image
+      name: IMAGE
+      type: string
+      priority: 0
+    schema:
+      openAPIV3Schema:
+        properties:
+          spec:
+            properties:
+              image:
+                type: string
+              replicas:
+                type: integer
+            required:
+            - image
+            type: object
+          status:
+            properties:
+              message:
+                type: string
+              ready:
+                type: boolean
+            type: object
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}
+```
+
+</Steps>
+
+## Annotations reference
+
+### Resource-level annotations
+
+These annotations are placed on the class that extends `CustomResource`.
+
+| Annotation | Package | Description |
+|---|---|---|
+| `@Group` | `io.fabric8.kubernetes.model.annotation` | The API group (e.g. `"org.example"`) |
+| `@Version` | `io.fabric8.kubernetes.model.annotation` | The API version (e.g. `"v1alpha1"`). Supports `storage`, `served`, and `deprecated` attributes. |
+| `@ShortNames` | `io.fabric8.kubernetes.model.annotation` | One or more short aliases for `kubectl` (e.g. `"ex"`) |
+| `@Plural` | `io.fabric8.kubernetes.model.annotation` | Overrides the auto-computed plural form of the kind name |
+| `@Annotations` | `io.fabric8.crd.generator.annotation` | Additional annotations added to the CRD `metadata` |
+| `@Labels` | `io.fabric8.crd.generator.annotation` | Additional labels added to the CRD `metadata` |
+| `@AdditionalPrinterColumn` | `io.fabric8.crd.generator.annotation` | Add a `kubectl get` column by JSON path (since 7.0.0) |
+| `@AdditionalSelectableField` | `io.fabric8.crd.generator.annotation` | Add a selectable field by JSON path for `--field-selector` filtering (since 7.0.0) |
+| `@ValidationRule` | `io.fabric8.generator.annotation` | CEL validation rule applied at the resource root |
+
+### Field-level annotations
+
+These annotations are placed on fields (or their accessor methods) inside spec and status classes.
+
+| Annotation | Package | Description |
+|---|---|---|
+| `@Required` | `io.fabric8.generator.annotation` | Marks the field as `required` in the schema |
+| `@Nullable` | `io.fabric8.generator.annotation` | Sets `nullable: true` on the field |
+| `@Default` | `io.fabric8.generator.annotation` | Sets a `default` value on the field (also marks it required) |
+| `@Min` | `io.fabric8.generator.annotation` | Sets `minimum` on a numeric field; use `inclusive = false` for exclusive |
+| `@Max` | `io.fabric8.generator.annotation` | Sets `maximum` on a numeric field; use `inclusive = false` for exclusive |
+| `@Size` | `io.fabric8.generator.annotation` | Sets length/item/property bounds on strings, arrays, and maps |
+| `@Pattern` | `io.fabric8.generator.annotation` | Sets a `pattern` regex constraint on a string field |
+| `@ValidationRule` | `io.fabric8.generator.annotation` | CEL validation rule applied to the field or containing object |
+| `@PrinterColumn` | `io.fabric8.crd.generator.annotation` | Expose the field as a `kubectl get` column |
+| `@SelectableField` | `io.fabric8.crd.generator.annotation` | Allow the field to be used as a `--field-selector` (since 7.0.0) |
+| `@SchemaFrom` | `io.fabric8.crd.generator.annotation` | Override the inferred schema type with the schema of another class |
+| `@SchemaSwap` | `io.fabric8.crd.generator.annotation` | Like `@SchemaFrom` but applied at the `CustomResource` class level |
+| `@PreserveUnknownFields` | `io.fabric8.crd.generator.annotation` | Adds `x-kubernetes-preserve-unknown-fields: true` |
+| `@JsonProperty` | `com.fasterxml.jackson.annotation` | Renames the field in the generated schema |
+| `@JsonPropertyDescription` | `com.fasterxml.jackson.annotation` | Adds a `description` to the field in the schema |
+| `@JsonIgnore` | `com.fasterxml.jackson.annotation` | Excludes the field from the generated schema |
+
+## Feature details
+
+### Required and nullable fields
+
+By default, fields are **optional** and non-nullable. Use `@Required` to add a field to the `required` list:
+
+```java
+public class ExampleSpec {
+    @Required
+    String image;
+
+    Integer replicas; // optional
+}
+```
+
+Use `@Nullable` to mark a field as explicitly nullable while still including it in `required`:
+
+```java
+public class ExampleSpec {
+    @Nullable
+    String someValue; // nullable: true, but still in required[]
+}
+```
+
+To mark the top-level `spec` or `status` as required, override the getter in your `CustomResource` subclass:
+
+```java
+public class Example extends CustomResource<ExampleSpec, ExampleStatus> {
+    @Override
+    @Required
+    public ExampleSpec getSpec() { return super.getSpec(); }
+
+    @Override
+    @Required
+    public ExampleStatus getStatus() { return super.getStatus(); }
+}
+```
+
+### PrinterColumn — customizing `kubectl get` output
+
+Annotate a field with `@PrinterColumn` to add it as a column when running `kubectl get`:
+
+```java
+public class ExampleSpec {
+    @PrinterColumn(name = "REPLICAS", priority = 0)
+    int replicas;
+}
+```
+
+Generated output:
+
+```yaml
+additionalPrinterColumns:
+- jsonPath: .spec.replicas
+  name: REPLICAS
+  type: integer
+  priority: 0
+```
+
+For columns based on arbitrary JSON paths (e.g. `metadata.creationTimestamp`), use `@AdditionalPrinterColumn` on the `CustomResource` class:
+
+```java
+@AdditionalPrinterColumn(
+    name = "Age",
+    jsonPath = ".metadata.creationTimestamp",
+    type = Type.DATE)
+public class Example extends CustomResource<ExampleSpec, ExampleStatus> {}
+```
+
+### Validation constraints
+
+```java
+public class ExampleSpec {
+    @Min(-1)
+    @Max(value = 100, inclusive = false) // exclusive maximum
+    int replicas;
+
+    @Size(min = 1, max = 253)
+    String hostname;
+
+    @Pattern("\\b[1-9]\\b")
+    String singleDigit;
+
+    @Default("IfNotPresent")
+    String imagePullPolicy;
+}
+```
+
+### CEL validation rules
+
+```java
+@ValidationRule("self.replicas <= 10")
+public class ExampleSpec {
+    int replicas;
+}
+```
+
+Or on a field:
+
+```java
+public class ExampleSpec {
+    @ValidationRule("self.startsWith('app-')")
+    String name;
+}
+```
+
+Generated output:
+
+```yaml
+spec:
+  type: object
+  x-kubernetes-validations:
+  - rule: self.replicas <= 10
+  properties:
+    name:
+      type: string
+      x-kubernetes-validations:
+      - rule: self.startsWith('app-')
+```
+
+### Schema substitution with `@SchemaFrom`
+
+Override the schema of a field entirely using the schema inferred from a different class:
+
+```java
+public class ExampleSpec {
+    @SchemaFrom(ExampleStatus.class)
+    int someValue; // will use ExampleStatus schema instead of integer
+}
+```
+
+Use `@SchemaSwap` on the `CustomResource` class for the same effect without touching the spec class:
+
+```java
+@SchemaSwap(
+    originalType = ExampleSpec.class,
+    fieldName = "someValue",
+    targetType = ExampleStatus.class)
+public class Example extends CustomResource<ExampleSpec, ExampleStatus>
+    implements Namespaced {}
+```
+
+### Multiple versions of the same kind
+
+Define the same kind across multiple packages — one per version — and the generator merges them into a single CRD:
+
+```java
+// package io.example.v2
+@Group("sample.fabric8.io")
+@Version(value = "v2", storage = true, served = true)
+public class Widget extends CustomResource<WidgetSpec, Void> {}
+
+// package io.example.v1
+@Group("sample.fabric8.io")
+@Version(value = "v1", storage = false, served = true, deprecated = true)
+public class Widget extends CustomResource<WidgetSpec, Void> {}
+```
+
+Only one version can have `storage = true`.
+
+### Scale subresource
+
+Annotate replicas and label-selector fields to emit the scale subresource:
+
+```java
+public class ExampleSpec {
+    @SpecReplicas
+    int replicas;
+}
+
+public class ExampleStatus {
+    @StatusReplicas
+    int replicas;
+
+    @LabelSelector
+    String labelSelector;
+}
+```
+
+### Preserve unknown fields
+
+Use a `JsonNode` field, or annotate with `@PreserveUnknownFields`, to emit `x-kubernetes-preserve-unknown-fields: true`:
+
+```java
+public class ExampleSpec {
+    JsonNode rawConfig; // automatically gets x-kubernetes-preserve-unknown-fields: true
+}
+```
+
+## Using the CLI tool
+
+The CRD Generator is also available as a standalone CLI for use outside of Maven/Gradle builds.
+
+### Install
+
+```bash
+export VERSION=$(wget -q -O - https://github.com/fabric8io/kubernetes-client/releases/latest \
+    --header "Accept: application/json" | jq -r '.tag_name' | cut -c 2-)
+wget -O crd-gen \
+    https://oss.sonatype.org/content/repositories/releases/io/fabric8/crd-generator-cli/$VERSION/crd-generator-cli-$VERSION.sh
+chmod a+x crd-gen
+./crd-gen --version
+```
+
+Or with [jbang](https://www.jbang.dev/):
+
+```bash
+jbang io.fabric8:crd-generator-cli:<version>
+```
+
+### Usage examples
+
+```bash
+# Scan a compiled classes directory
+crd-gen target/classes/
+
+# Scan a JAR file
+crd-gen my-custom-resources.jar
+
+# Generate from a single class name (with explicit classpath)
+crd-gen -cp target/classes/ com.example.MyCustomResource
+
+# Generate from multiple classes, writing to a specific output directory
+crd-gen -cp target/classes/ -o output/ \
+    com.example.v1.MyCustomResource \
+    com.example.v2.MyCustomResource
+
+# Include only a specific package
+crd-gen --include-package com.example.api target/classes/
+```
+
+## Maven plugin configuration reference
+
+| Parameter | Default | Description |
+|---|---|---|
+| `outputDirectory` | `${project.build.outputDirectory}/META-INF/fabric8/` | Where CRD files are written |
+| `customResourceClasses` | *(scan)* | Explicit list of fully-qualified class names; skips scanning |
+| `dependenciesToScan` | *(none)* | Maven dependencies (GAV) to scan in addition to the project |
+| `classpath` | `WITH_RUNTIME_DEPENDENCIES` | Scope of classes to include: `PROJECT_ONLY`, `WITH_COMPILE_DEPENDENCIES`, `WITH_RUNTIME_DEPENDENCIES`, `WITH_ALL_DEPENDENCIES` |
+| `inclusions` / `exclusions` | *(none)* | Filter classes by package name after scanning |
+| `implicitPreserveUnknownFields` | `false` | Add `x-kubernetes-preserve-unknown-fields: true` to objects with `@JsonAnyGetter`/`@JsonAnySetter` |
+| `forceIndex` | `false` | Regenerate the Jandex index even if one already exists |
+| `parallel` | `true` | Generate CRDs in parallel |
+| `skip` | `false` | Skip execution entirely |
+
+### Scanning a dependency
+
+```xml
+<plugin>
+  <groupId>io.fabric8</groupId>
+  <artifactId>crd-generator-maven-plugin</artifactId>
+  <version>${fabric8.kubernetes-client.version}</version>
+  <executions>
+    <execution>
+      <goals><goal>generate</goal></goals>
+      <configuration>
+        <dependenciesToScan>
+          <dependency>
+            <groupId>com.example</groupId>
+            <artifactId>my-crds</artifactId>
+          </dependency>
+        </dependenciesToScan>
+      </configuration>
+    </execution>
+  </executions>
+</plugin>
+```
+
+### Explicit class list
+
+```xml
+<configuration>
+  <customResourceClasses>
+    <customResourceClass>io.example.v1.MyResource</customResourceClass>
+    <customResourceClass>io.example.v2.MyResource</customResourceClass>
+  </customResourceClasses>
+</configuration>
+```
+
+## Migrating from APT (v1)
+
+The APT-based generator (`io.fabric8:crd-generator-apt`) is deprecated since 7.0.0. The v2 tools use **the same set of annotations**, so no changes to your Java classes are needed.
+
+**What changes:**
+
+1. Remove the `crd-generator-apt` dependency from your `pom.xml`.
+2. Add the `crd-generator-maven-plugin` plugin block shown in the [quick start](#quick-start).
+
+**Breaking changes in v2:**
+
+- `@Min` and `@Max` are now restricted to numeric fields only.
+- `@Pattern` is now restricted to string fields only.
+- The `format` attribute of `@PrinterColumn` changed from `String` to the `PrinterColumnFormat` enum (applies only if upgrading from v6).
+
+<Tip>
+New annotations introduced in v2 (`@Categories`, `@AdditionalPrinterColumn`, `@SelectableField`, `@AdditionalSelectableField`, `@Size`) are only processed by the v2 generator and have no effect with the legacy APT processor.
+</Tip>

@@ -1,0 +1,529 @@
+---
+title: "OpenShift Resources"
+description: "Work with OpenShift-specific resources—DeploymentConfigs, BuildConfigs, Routes, Projects, ImageStreams, and more—using the Fabric8 OpenShift client."
+---
+
+Fabric8 includes a dedicated OpenShift client that extends the standard Kubernetes client with OpenShift-specific resources. It shares the same fluent DSL patterns, so everything you know from the Kubernetes client applies here too.
+
+<Note>
+The OpenShift client works with any supported OpenShift version. The same binary supports both Kubernetes and OpenShift—you simply adapt the client for OpenShift-specific APIs.
+</Note>
+
+## Getting the OpenShift client
+
+Use `adapt()` to get an `OpenShiftClient` from an existing `KubernetesClient`:
+
+```java
+try (KubernetesClient client = new KubernetesClientBuilder().build();
+     OpenShiftClient osClient = client.adapt(OpenShiftClient.class)) {
+    // Use osClient for OpenShift-specific resources
+}
+```
+
+Or instantiate directly:
+
+```java
+try (OpenShiftClient client = new KubernetesClientBuilder().build().adapt(OpenShiftClient.class)) {
+    // Do stuff with client
+}
+```
+
+**With custom configuration (e.g. OAuth token)**
+
+```java
+Config config = new ConfigBuilder()
+    .withMasterUrl("https://api.my-cluster.example.com:6443")
+    .withOauthToken("your-oauth-token-here")
+    .build();
+
+try (OpenShiftClient client = new KubernetesClientBuilder()
+    .withConfig(config).build().adapt(OpenShiftClient.class)) {
+    // Use client
+}
+```
+
+<AccordionGroup>
+
+<Accordion title="DeploymentConfigs">
+
+DeploymentConfigs (`dc`) are an OpenShift-native predecessor to Kubernetes Deployments. They are accessed via `client.deploymentConfigs()`.
+
+**Create a DeploymentConfig**
+
+```java
+DeploymentConfig dc = new DeploymentConfigBuilder()
+    .withNewMetadata().withName("my-app").endMetadata()
+    .withNewSpec()
+        .withReplicas(2)
+        .withNewTemplate()
+            .withNewMetadata().addToLabels("app", "my-app").endMetadata()
+            .withNewSpec()
+                .addNewContainer()
+                    .withName("my-app")
+                    .withImage("openshift/mysql-55-centos7")
+                    .addNewPort().withContainerPort(3306).endPort()
+                .endContainer()
+            .endSpec()
+        .endTemplate()
+    .endSpec()
+    .build();
+
+client.deploymentConfigs().inNamespace("myproject").resource(dc).create();
+```
+
+**Get, list, and update**
+
+```java
+// Get
+DeploymentConfig dc = client.deploymentConfigs()
+    .inNamespace("myproject").withName("my-app").get();
+
+// List in a namespace
+DeploymentConfigList dcList = client.deploymentConfigs().inNamespace("myproject").list();
+
+// List in any namespace
+DeploymentConfigList dcList = client.deploymentConfigs().inAnyNamespace().list();
+
+// List with labels
+DeploymentConfigList dcList = client.deploymentConfigs()
+    .inNamespace("myproject").withLabel("env", "prod").list();
+
+// Update replicas
+client.deploymentConfigs().inNamespace("myproject").withName("my-app").edit(
+    d -> new DeploymentConfigBuilder(d).editSpec().withReplicas(3).endSpec().build()
+);
+
+// Apply (create or update)
+client.deploymentConfigs().inNamespace("myproject").resource(dc).serverSideApply();
+```
+
+**Delete and watch**
+
+```java
+// Delete
+client.deploymentConfigs().inNamespace("myproject").withName("my-app").delete();
+
+// Watch
+client.deploymentConfigs().inNamespace("myproject").watch(new Watcher<>() {
+    @Override
+    public void eventReceived(Action action, DeploymentConfig resource) {
+        System.out.println(action + ": " + resource.getMetadata().getName());
+    }
+
+    @Override
+    public void onClose(WatcherException cause) { }
+});
+```
+
+</Accordion>
+
+<Accordion title="BuildConfigs">
+
+BuildConfigs define how source code is built into container images in OpenShift. They are accessed via `client.buildConfigs()`.
+
+**Create a BuildConfig**
+
+```java
+BuildConfig bc = new BuildConfigBuilder()
+    .withNewMetadata().withName("my-app-build").endMetadata()
+    .withNewSpec()
+        .addNewTrigger()
+            .withType("GitHub")
+            .withNewGithub().withSecret("github-secret").endGithub()
+        .endTrigger()
+        .addNewTrigger()
+            .withType("ImageChange")
+        .endTrigger()
+        .withNewSource()
+            .withType("Git")
+            .withNewGit().withUri("https://github.com/myorg/my-app").endGit()
+        .endSource()
+        .withNewStrategy()
+            .withType("Source")
+            .withNewSourceStrategy()
+                .withNewFrom()
+                    .withKind("ImageStreamTag")
+                    .withName("python:3.9")
+                .endFrom()
+            .endSourceStrategy()
+        .endStrategy()
+        .withNewOutput()
+            .withNewTo()
+                .withKind("ImageStreamTag")
+                .withName("my-app:latest")
+            .endTo()
+        .endOutput()
+        .withNewPostCommit()
+            .withScript("python -m pytest tests/")
+        .endPostCommit()
+    .endSpec()
+    .build();
+
+client.buildConfigs().inNamespace("myproject").resource(bc).create();
+```
+
+**List, delete, and watch**
+
+```java
+// List in a namespace
+BuildConfigList bcList = client.buildConfigs().inNamespace("myproject").list();
+
+// List with label selector
+BuildConfigList bcList = client.buildConfigs()
+    .inNamespace("myproject").withLabel("app", "my-app").list();
+
+// Delete
+client.buildConfigs().inNamespace("myproject").withName("my-app-build").delete();
+
+// Watch
+client.buildConfigs().inNamespace("myproject").watch(new Watcher<>() {
+    @Override
+    public void eventReceived(Action action, BuildConfig resource) {
+        System.out.println(action + ": " + resource.getMetadata().getName());
+    }
+
+    @Override
+    public void onClose(WatcherException cause) { }
+});
+```
+
+</Accordion>
+
+<Accordion title="Routes">
+
+Routes expose services to external traffic via a hostname. They are accessed via `client.routes()`.
+
+**Create a Route**
+
+```java
+Route route = new RouteBuilder()
+    .withNewMetadata().withName("my-app-route").endMetadata()
+    .withNewSpec()
+        .withHost("my-app.apps.example.com")
+        .withNewTo()
+            .withKind("Service")
+            .withName("my-app-service")
+        .endTo()
+        .withNewPort()
+            .withNewTargetPort().withStrVal("8080").endTargetPort()
+        .endPort()
+    .endSpec()
+    .build();
+
+client.routes().inNamespace("myproject").resource(route).create();
+```
+
+**Create a Route with TLS termination**
+
+```java
+Route tlsRoute = new RouteBuilder()
+    .withNewMetadata().withName("my-secure-route").endMetadata()
+    .withNewSpec()
+        .withHost("secure.apps.example.com")
+        .withNewTo().withKind("Service").withName("my-app-service").endTo()
+        .withNewTls()
+            .withTermination("edge")
+            .withInsecureEdgeTerminationPolicy("Redirect")
+        .endTls()
+    .endSpec()
+    .build();
+
+client.routes().inNamespace("myproject").resource(tlsRoute).create();
+```
+
+**Get, list, apply, and delete**
+
+```java
+// Get
+Route route = client.routes().inNamespace("myproject").withName("my-app-route").get();
+
+// List in a namespace
+RouteList routeList = client.routes().inNamespace("myproject").list();
+
+// List in any namespace
+RouteList routeList = client.routes().inAnyNamespace().list();
+
+// List with labels
+RouteList routeList = client.routes()
+    .inNamespace("myproject").withLabel("app", "my-app").list();
+
+// Apply (create or update)
+client.routes().inNamespace("myproject").resource(route).serverSideApply();
+
+// Delete
+client.routes().inNamespace("myproject").withName("my-app-route").delete();
+```
+
+</Accordion>
+
+<Accordion title="Projects">
+
+Projects are OpenShift's equivalent of Kubernetes Namespaces, with additional metadata and access controls. They are accessed via `client.projects()`.
+
+**Create a Project**
+
+Use `ProjectRequest` to request a new project (which goes through OpenShift's project creation workflow):
+
+```java
+ProjectRequest request = client.projectrequests().create(
+    new ProjectRequestBuilder()
+        .withNewMetadata().withName("my-new-project").endMetadata()
+        .withDisplayName("My New Project")
+        .withDescription("Project for the my-app team")
+        .build()
+);
+```
+
+**Get, list, and delete**
+
+```java
+// Get a project
+Project project = client.projects().withName("myproject").get();
+
+// List all projects (that the current user has access to)
+ProjectList projectList = client.projects().list();
+
+// Delete
+client.projects().withName("my-new-project").delete();
+```
+
+</Accordion>
+
+<Accordion title="ImageStreams">
+
+ImageStreams track container images and their tags within OpenShift. They are accessed via `client.imageStreams()`.
+
+**Create an ImageStream**
+
+```java
+ImageStream imageStream = new ImageStreamBuilder()
+    .withNewMetadata()
+        .withName("my-app")
+        .addToLabels("app", "my-app")
+    .endMetadata()
+    .withNewSpec()
+        .addNewTag()
+            .withName("latest")
+        .endTag()
+        .withDockerImageRepository("quay.io/myorg/my-app")
+    .endSpec()
+    .withNewStatus().withDockerImageRepository("").endStatus()
+    .build();
+
+client.imageStreams().inNamespace("myproject").resource(imageStream).create();
+```
+
+**Get, list, and delete**
+
+```java
+// Get
+ImageStream is = client.imageStreams()
+    .inNamespace("myproject").withName("my-app").get();
+
+// List in a namespace
+ImageStreamList isList = client.imageStreams().inNamespace("myproject").list();
+
+// List in any namespace
+ImageStreamList isList = client.imageStreams().inAnyNamespace().list();
+
+// List with labels
+ImageStreamList isList = client.imageStreams()
+    .inNamespace("myproject").withLabel("app", "my-app").list();
+
+// Apply
+client.imageStreams().inNamespace("myproject").resource(imageStream).serverSideApply();
+
+// Delete
+client.imageStreams().inNamespace("myproject").withName("my-app").delete();
+```
+
+</Accordion>
+
+<Accordion title="CatalogSources (OperatorHub)">
+
+CatalogSources represent catalogs of operators available for installation via OLM (Operator Lifecycle Manager). They are accessed via `client.operatorHub().catalogSources()`.
+
+```java
+// Create a CatalogSource
+CatalogSource cs = new CatalogSourceBuilder()
+    .withNewMetadata().withName("my-catalog").endMetadata()
+    .withNewSpec()
+        .withSourceType("grpc")
+        .withImage("quay.io/myorg/my-catalog:latest")
+        .withDisplayName("My Operator Catalog")
+        .withPublisher("My Org")
+    .endSpec()
+    .build();
+
+client.operatorHub().catalogSources().inNamespace("openshift-marketplace").resource(cs).create();
+
+// List in a namespace
+CatalogSourceList csList = client.operatorHub().catalogSources()
+    .inNamespace("openshift-marketplace").list();
+
+// Delete
+client.operatorHub().catalogSources()
+    .inNamespace("openshift-marketplace").withName("my-catalog").delete();
+```
+
+</Accordion>
+
+<Accordion title="ClusterResourceQuotas">
+
+ClusterResourceQuotas are OpenShift extensions that span multiple namespaces. They are accessed via `client.quotas().clusterResourceQuotas()`.
+
+```java
+// Create a ClusterResourceQuota
+Map<String, Quantity> hard = new HashMap<>();
+hard.put("pods", new Quantity("50"));
+hard.put("secrets", new Quantity("100"));
+
+ClusterResourceQuota crq = new ClusterResourceQuotaBuilder()
+    .withNewMetadata().withName("team-quota").endMetadata()
+    .withNewSpec()
+        .withNewSelector()
+            .addToAnnotations("openshift.io/requester", "team-alpha")
+        .endSelector()
+        .withQuota(new ResourceQuotaSpecBuilder().withHard(hard).build())
+    .endSpec()
+    .build();
+
+client.quotas().clusterResourceQuotas().resource(crq).create();
+
+// List
+ClusterResourceQuotaList crqList = client.quotas().clusterResourceQuotas().list();
+
+// Delete
+client.quotas().clusterResourceQuotas().withName("team-quota").delete();
+```
+
+</Accordion>
+
+<Accordion title="ClusterVersion">
+
+Read the current OpenShift cluster version via `client.config().clusterVersions()`.
+
+```java
+try (OpenShiftClient client = new KubernetesClientBuilder().build().adapt(OpenShiftClient.class)) {
+    ClusterVersion version = client.config().clusterVersions().withName("version").get();
+    System.out.println("Cluster version: " + version.getStatus().getDesired().getVersion());
+}
+```
+
+</Accordion>
+
+<Accordion title="EgressNetworkPolicies">
+
+EgressNetworkPolicies control outbound network traffic from a namespace. They are accessed via `client.egressNetworkPolicies()`.
+
+```java
+// Create an EgressNetworkPolicy
+EgressNetworkPolicy enp = new EgressNetworkPolicyBuilder()
+    .withNewMetadata()
+        .withName("allow-dns-and-internal")
+        .withNamespace("myproject")
+    .endMetadata()
+    .withNewSpec()
+        .addNewEgress()
+            .withType("Allow")
+            .withNewTo().withCidrSelector("10.0.0.0/8").endTo()
+        .endEgress()
+        .addNewEgress()
+            .withType("Allow")
+            .withNewTo().withDnsName("api.example.com").endTo()
+        .endEgress()
+        .addNewEgress()
+            .withType("Deny")
+            .withNewTo().withCidrSelector("0.0.0.0/0").endTo()
+        .endEgress()
+    .endSpec()
+    .build();
+
+client.egressNetworkPolicies().inNamespace("myproject").resource(enp).create();
+
+// List in a namespace
+EgressNetworkPolicyList enpList = client.egressNetworkPolicies()
+    .inNamespace("myproject").list();
+
+// Delete
+client.egressNetworkPolicies().inNamespace("myproject")
+    .withName("allow-dns-and-internal").delete();
+```
+
+</Accordion>
+
+<Accordion title="PrometheusRules and ServiceMonitors">
+
+OpenShift bundles the Prometheus operator. PrometheusRules and ServiceMonitors are accessed via `client.monitoring()`.
+
+**PrometheusRule**
+
+```java
+PrometheusRule rule = new PrometheusRuleBuilder()
+    .withNewMetadata().withName("my-alerts").endMetadata()
+    .withNewSpec()
+        .addNewGroup()
+            .withName("my-app.rules")
+            .addNewRule()
+                .withAlert("HighErrorRate")
+                .withNewExpr().withStrVal("rate(http_requests_total{status=~\"5..\"}[5m]) > 0.05").endExpr()
+            .endRule()
+        .endGroup()
+    .endSpec()
+    .build();
+
+client.monitoring().prometheusRules().inNamespace("myproject").resource(rule).create();
+```
+
+**ServiceMonitor**
+
+```java
+ServiceMonitor monitor = new ServiceMonitorBuilder()
+    .withNewMetadata()
+        .withName("my-app-monitor")
+        .addToLabels("prometheus", "kube-prometheus")
+    .endMetadata()
+    .withNewSpec()
+        .withNewNamespaceSelector().withAny(true).endNamespaceSelector()
+        .withNewSelector().addToMatchLabels("app", "my-app").endSelector()
+        .addNewEndpoint()
+            .withPort("metrics")
+            .withInterval("30s")
+        .endEndpoint()
+    .endSpec()
+    .build();
+
+client.monitoring().serviceMonitors().inNamespace("myproject").resource(monitor).create();
+```
+
+</Accordion>
+
+</AccordionGroup>
+
+## Server-side apply with OpenShift resources
+
+All OpenShift resources support server-side apply, just like Kubernetes resources:
+
+```java
+// Create or update a Route
+client.routes().inNamespace("myproject").resource(route).serverSideApply();
+
+// Force when there are conflicting field managers
+client.routes().inNamespace("myproject").resource(route).forceConflicts().serverSideApply();
+```
+
+## Checking OpenShift support
+
+You can check at runtime whether the cluster is an OpenShift cluster before adapting:
+
+```java
+try (KubernetesClient client = new KubernetesClientBuilder().build()) {
+    if (client.isAdaptable(OpenShiftClient.class)) {
+        try (OpenShiftClient osClient = client.adapt(OpenShiftClient.class)) {
+            // Safely use OpenShift-specific APIs
+        }
+    } else {
+        System.out.println("Connected to a plain Kubernetes cluster");
+    }
+}
+```

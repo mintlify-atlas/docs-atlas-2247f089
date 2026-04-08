@@ -1,0 +1,363 @@
+---
+title: "Installation"
+description: "Add the Fabric8 Kubernetes Client to your Maven or Gradle project, manage versions with the BOM, and choose an HTTP client implementation."
+---
+
+The Fabric8 Kubernetes Client is published to Maven Central under the `io.fabric8` group ID. All artifacts share the same version number, so the BOM is the recommended way to keep them aligned.
+
+## Basic dependency
+
+The `kubernetes-client` artifact bundles everything you need, including the default Vert.x HTTP client:
+
+<CodeGroup>
+
+```xml Maven
+<dependency>
+  <groupId>io.fabric8</groupId>
+  <artifactId>kubernetes-client</artifactId>
+  <version>7.0.0</version>
+</dependency>
+```
+
+```groovy Gradle
+implementation 'io.fabric8:kubernetes-client:7.0.0'
+```
+
+</CodeGroup>
+
+<Note>
+  Check [Maven Central](https://search.maven.org/search?q=g:io.fabric8%20a:kubernetes-client) for the latest stable release. The current development version in the repository is `7.7-SNAPSHOT`.
+</Note>
+
+## Managing versions with the BOM
+
+If your project already pulls in a transitive dependency on Fabric8 (for example, via Spring Cloud or Strimzi), use the `kubernetes-client-bom` to pin all Fabric8 artifacts to a single consistent version and avoid classpath conflicts.
+
+<CodeGroup>
+
+```xml Maven
+<dependencyManagement>
+  <dependencies>
+    <dependency>
+      <groupId>io.fabric8</groupId>
+      <artifactId>kubernetes-client-bom</artifactId>
+      <version>7.0.0</version>
+      <type>pom</type>
+      <scope>import</scope>
+    </dependency>
+  </dependencies>
+</dependencyManagement>
+
+<!-- Version is now managed by the BOM -->
+<dependencies>
+  <dependency>
+    <groupId>io.fabric8</groupId>
+    <artifactId>kubernetes-client</artifactId>
+  </dependency>
+</dependencies>
+```
+
+```groovy Gradle
+dependencies {
+    implementation platform('io.fabric8:kubernetes-client-bom:7.0.0')
+    implementation 'io.fabric8:kubernetes-client'
+}
+```
+
+</CodeGroup>
+
+## API / implementation split
+
+Since version 6, the client is split into an API module and an implementation module. This lets library authors keep a clean compile-time classpath while deferring the runtime HTTP client choice to the application.
+
+| Artifact | Scope | Purpose |
+|---|---|---|
+| `kubernetes-client-api` | `compile` | Interfaces and model classes only — no runtime dependencies |
+| `kubernetes-client` | `runtime` | Full implementation including Vert.x HTTP client |
+
+Use this pattern when writing a library that other projects will consume:
+
+<CodeGroup>
+
+```xml Maven
+<dependencies>
+  <!-- Compile against the API only -->
+  <dependency>
+    <groupId>io.fabric8</groupId>
+    <artifactId>kubernetes-client-api</artifactId>
+    <version>7.0.0</version>
+  </dependency>
+
+  <!-- Bring in the implementation at runtime (e.g. in your app module or test scope) -->
+  <dependency>
+    <groupId>io.fabric8</groupId>
+    <artifactId>kubernetes-client</artifactId>
+    <version>7.0.0</version>
+    <scope>runtime</scope>
+  </dependency>
+</dependencies>
+```
+
+```groovy Gradle
+dependencies {
+    compileOnly 'io.fabric8:kubernetes-client-api:7.0.0'
+    runtimeOnly  'io.fabric8:kubernetes-client:7.0.0'
+}
+```
+
+</CodeGroup>
+
+<Note>
+  If you use internal implementation classes (not just interfaces) you must keep `kubernetes-client` on the compile scope.
+</Note>
+
+## Switching HTTP clients
+
+The `kubernetes-client` artifact ships with `kubernetes-httpclient-vertx` as the default runtime HTTP client. You can replace it with any of the three alternatives below.
+
+<Tabs>
+
+<Tab title="Vert.x (default)">
+
+No additional configuration needed. The Vert.x client is included transitively by `kubernetes-client`.
+
+```xml Maven – keep the default
+<dependency>
+  <groupId>io.fabric8</groupId>
+  <artifactId>kubernetes-client</artifactId>
+  <version>7.0.0</version>
+  <!-- kubernetes-httpclient-vertx is included automatically -->
+</dependency>
+```
+
+The Vert.x client uses a small, shared worker pool regardless of how many watches or informers are active, making it well-suited for operator workloads.
+
+</Tab>
+
+<Tab title="OkHttp">
+
+Exclude the Vert.x client and add `kubernetes-httpclient-okhttp`:
+
+<CodeGroup>
+
+```xml Maven
+<dependency>
+  <groupId>io.fabric8</groupId>
+  <artifactId>kubernetes-client</artifactId>
+  <version>7.0.0</version>
+  <exclusions>
+    <exclusion>
+      <groupId>io.fabric8</groupId>
+      <artifactId>kubernetes-httpclient-vertx</artifactId>
+    </exclusion>
+  </exclusions>
+</dependency>
+
+<dependency>
+  <groupId>io.fabric8</groupId>
+  <artifactId>kubernetes-httpclient-okhttp</artifactId>
+  <version>7.0.0</version>
+</dependency>
+```
+
+```groovy Gradle
+configurations.all {
+    exclude group: 'io.fabric8', module: 'kubernetes-httpclient-vertx'
+}
+
+dependencies {
+    implementation 'io.fabric8:kubernetes-client:7.0.0'
+    implementation 'io.fabric8:kubernetes-httpclient-okhttp:7.0.0'
+}
+```
+
+</CodeGroup>
+
+<Warning>
+  OkHttp dedicates 2 threads per active WebSocket connection. High watch/informer counts can lead to a large number of threads. Prefer the Vert.x, Jetty, or JDK clients for operator workloads with many watches.
+</Warning>
+
+</Tab>
+
+<Tab title="Jetty">
+
+<CodeGroup>
+
+```xml Maven
+<dependency>
+  <groupId>io.fabric8</groupId>
+  <artifactId>kubernetes-client</artifactId>
+  <version>7.0.0</version>
+  <exclusions>
+    <exclusion>
+      <groupId>io.fabric8</groupId>
+      <artifactId>kubernetes-httpclient-vertx</artifactId>
+    </exclusion>
+  </exclusions>
+</dependency>
+
+<dependency>
+  <groupId>io.fabric8</groupId>
+  <artifactId>kubernetes-httpclient-jetty</artifactId>
+  <version>7.0.0</version>
+</dependency>
+```
+
+```groovy Gradle
+configurations.all {
+    exclude group: 'io.fabric8', module: 'kubernetes-httpclient-vertx'
+}
+
+dependencies {
+    implementation 'io.fabric8:kubernetes-client:7.0.0'
+    implementation 'io.fabric8:kubernetes-httpclient-jetty:7.0.0'
+}
+```
+
+</CodeGroup>
+
+The Jetty client uses a shared selector/worker thread model — suitable for applications that already depend on Jetty. The version used is `11.0.x` (Jakarta EE 9 baseline).
+
+</Tab>
+
+<Tab title="JDK (Java 11+)">
+
+<CodeGroup>
+
+```xml Maven
+<dependency>
+  <groupId>io.fabric8</groupId>
+  <artifactId>kubernetes-client</artifactId>
+  <version>7.0.0</version>
+  <exclusions>
+    <exclusion>
+      <groupId>io.fabric8</groupId>
+      <artifactId>kubernetes-httpclient-vertx</artifactId>
+    </exclusion>
+  </exclusions>
+</dependency>
+
+<dependency>
+  <groupId>io.fabric8</groupId>
+  <artifactId>kubernetes-httpclient-jdk</artifactId>
+  <version>7.0.0</version>
+</dependency>
+```
+
+```groovy Gradle
+configurations.all {
+    exclude group: 'io.fabric8', module: 'kubernetes-httpclient-vertx'
+}
+
+dependencies {
+    implementation 'io.fabric8:kubernetes-client:7.0.0'
+    implementation 'io.fabric8:kubernetes-httpclient-jdk:7.0.0'
+}
+```
+
+</CodeGroup>
+
+The JDK HTTP client requires no additional transitive dependencies. It uses the same shared thread-pool model as Vert.x and Jetty, making it a good zero-dependency option.
+
+</Tab>
+
+</Tabs>
+
+## Available modules
+
+### Core
+
+| Artifact ID | Description |
+|---|---|
+| `kubernetes-client` | Main client with Vert.x HTTP (default). Use this for most applications. |
+| `kubernetes-client-api` | Interfaces and model classes only. Use as `compile` scope in libraries. |
+| `kubernetes-client-bom` | Bill of Materials — import to pin all Fabric8 versions in one place. |
+| `openshift-client` | Extends `kubernetes-client` with OpenShift-specific resources (Builds, Routes, ImageStreams, etc.). |
+| `openshift-client-api` | OpenShift API interfaces only. |
+
+### HTTP client implementations
+
+| Artifact ID | Description |
+|---|---|
+| `kubernetes-httpclient-vertx` | Vert.x HTTP client (default, included by `kubernetes-client`). |
+| `kubernetes-httpclient-vertx-5` | Vert.x 5 HTTP client (alternative, for Vert.x 5 users). |
+| `kubernetes-httpclient-okhttp` | OkHttp implementation. |
+| `kubernetes-httpclient-jetty` | Jetty 11 implementation. |
+| `kubernetes-httpclient-jdk` | Java 11+ built-in HTTP client — no extra dependencies. |
+
+### Testing
+
+| Artifact ID | Description |
+|---|---|
+| `kubernetes-server-mock` | In-memory Kubernetes API server mock. Supports expectations mode and CRUD mode. |
+| `kubernetes-junit-jupiter` | JUnit 5 extension — `@EnableKubernetesMockClient` annotation. |
+| `kube-api-test` | Boots a real etcd + API server binary for integration testing. Use `@EnableKubeAPIServer`. |
+
+### Extensions
+
+| Artifact ID | Description |
+|---|---|
+| `knative-client` | Knative Serving and Eventing resources. |
+| `tekton-client` | Tekton Pipelines, Tasks, and PipelineRuns. |
+| `istio-client` | Istio VirtualServices, DestinationRules, Gateways, etc. |
+| `volcano-client` | Volcano batch scheduling resources. |
+| `chaosmesh-client` | Chaos Mesh chaos engineering resources. |
+| `open-cluster-management-client` | Open Cluster Management resources. |
+
+### Code generation
+
+| Artifact ID | Description |
+|---|---|
+| `crd-generator-maven-plugin` | Maven plugin — generate CRD YAML from annotated Java classes. |
+| `java-generator-maven-plugin` | Maven plugin — generate Java model classes from CRD YAML. |
+| `generator-annotations` | `@Group`, `@Version`, `@Singular`, and other annotations used with code generation. |
+
+## OpenShift
+
+To work with OpenShift-specific APIs, depend on `openshift-client` (or `openshift-client-api`) instead of the Kubernetes variants:
+
+<CodeGroup>
+
+```xml Maven
+<dependency>
+  <groupId>io.fabric8</groupId>
+  <artifactId>openshift-client</artifactId>
+  <version>7.0.0</version>
+</dependency>
+```
+
+```groovy Gradle
+implementation 'io.fabric8:openshift-client:7.0.0'
+```
+
+</CodeGroup>
+
+You can also adapt an existing `KubernetesClient` at runtime:
+
+```java
+KubernetesClient client = new KubernetesClientBuilder().build();
+
+if (client.isAdaptable(OpenShiftClient.class)) {
+    OpenShiftClient osClient = client.adapt(OpenShiftClient.class);
+    // use OpenShift-specific APIs
+}
+```
+
+<Note>
+  Adapting does not create a new HTTP connection. Both the original and adapted clients share the same underlying resources. Closing either one shuts down both.
+</Note>
+
+## Java version requirement
+
+The client requires **Java 11 or later**. Java 11 language features are used throughout the codebase. The JDK HTTP client implementation (`kubernetes-httpclient-jdk`) relies on `java.net.http`, which is also part of Java 11.
+
+## Next steps
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Create a client and make your first API call
+  </Card>
+  <Card title="Client Configuration" icon="sliders" href="/concepts/client-configuration">
+    Kubeconfig, tokens, TLS, proxies, and timeouts
+  </Card>
+</CardGroup>

@@ -1,0 +1,339 @@
+---
+title: "Networking"
+description: "Work with Kubernetes networking resources—Services, Ingress, NetworkPolicy, and EndpointSlices—using the Fabric8 Kubernetes Client fluent DSL."
+---
+
+Fabric8 exposes all Kubernetes networking primitives through its fluent DSL. Core resources like Services live under `client.services()`, while networking group resources such as Ingress, NetworkPolicy, and EndpointSlices are accessed through `client.network()` and `client.discovery()`.
+
+<AccordionGroup>
+
+<Accordion title="Services">
+
+Services are accessed via `client.services()`.
+
+**Load and get**
+
+```java
+// Load from YAML
+Service svc = client.services().load(new FileInputStream("service.yaml")).item();
+
+// Get from the API server
+Service svc = client.services().inNamespace("default").withName("my-service").get();
+```
+
+**Create a ClusterIP service**
+
+ClusterIP is the default service type. It exposes the service on a cluster-internal IP.
+
+```java
+Service clusterIpSvc = new ServiceBuilder()
+    .withNewMetadata().withName("my-service").endMetadata()
+    .withNewSpec()
+        .withType("ClusterIP")
+        .addToSelector("app", "myapp")
+        .addNewPort()
+            .withProtocol("TCP")
+            .withPort(80)
+            .withTargetPort(new IntOrString(8080))
+        .endPort()
+    .endSpec()
+    .build();
+
+client.services().inNamespace("default").resource(clusterIpSvc).create();
+```
+
+**Create a NodePort service**
+
+NodePort exposes the service on each node's IP at a static port.
+
+```java
+Service nodePortSvc = new ServiceBuilder()
+    .withNewMetadata().withName("my-nodeport-service").endMetadata()
+    .withNewSpec()
+        .withType("NodePort")
+        .addToSelector("app", "myapp")
+        .addNewPort()
+            .withProtocol("TCP")
+            .withPort(80)
+            .withTargetPort(new IntOrString(8080))
+            .withNodePort(30080)
+        .endPort()
+    .endSpec()
+    .build();
+
+client.services().inNamespace("default").resource(nodePortSvc).create();
+```
+
+**Create a LoadBalancer service**
+
+LoadBalancer provisions an external load balancer (on supported cloud providers).
+
+```java
+Service lbSvc = new ServiceBuilder()
+    .withNewMetadata().withName("my-lb-service").endMetadata()
+    .withNewSpec()
+        .withType("LoadBalancer")
+        .addToSelector("app", "myapp")
+        .addNewPort()
+            .withProtocol("TCP")
+            .withPort(443)
+            .withTargetPort(new IntOrString(8443))
+        .endPort()
+    .endSpec()
+    .build();
+
+client.services().inNamespace("default").resource(lbSvc).create();
+```
+
+**List, update, and delete**
+
+```java
+// List services in a namespace
+ServiceList svcList = client.services().inNamespace("default").list();
+
+// List in any namespace
+ServiceList svcList = client.services().inAnyNamespace().list();
+
+// List with label selector
+ServiceList svcList = client.services().inNamespace("default").withLabel("env", "prod").list();
+
+// Apply (create or update)
+client.services().inNamespace("default").resource(svc).serverSideApply();
+
+// Delete
+client.services().inNamespace("default").withName("my-service").delete();
+```
+
+**Watch services**
+
+```java
+client.services().inNamespace("default").watch(new Watcher<>() {
+    @Override
+    public void eventReceived(Action action, Service resource) {
+        System.out.println(action + ": " + resource.getMetadata().getName());
+    }
+
+    @Override
+    public void onClose(WatcherException cause) { }
+});
+```
+
+</Accordion>
+
+<Accordion title="Ingress">
+
+Ingress resources are accessed via `client.network().v1().ingresses()`.
+
+**Get and create**
+
+```java
+// Get from the API server
+Ingress ingress = client.network().v1().ingresses()
+    .inNamespace("default").withName("my-ingress").get();
+
+// Create an Ingress with path-based routing
+Ingress ingress = new IngressBuilder()
+    .withNewMetadata()
+        .withName("my-ingress")
+        .addToAnnotations("nginx.ingress.kubernetes.io/rewrite-target", "/")
+    .endMetadata()
+    .withNewSpec()
+        .addNewRule()
+            .withHost("myapp.example.com")
+            .withNewHttp()
+                .addNewPath()
+                    .withPath("/api")
+                    .withPathType("Prefix")
+                    .withNewBackend()
+                        .withNewService()
+                            .withName("api-service")
+                            .withNewPort().withNumber(80).endPort()
+                        .endService()
+                    .endBackend()
+                .endPath()
+            .endHttp()
+        .endRule()
+    .endSpec()
+    .build();
+
+client.network().v1().ingresses().inNamespace("default").resource(ingress).create();
+```
+
+**List and delete**
+
+```java
+// List in a namespace
+IngressList ingressList = client.network().v1().ingresses().inNamespace("default").list();
+
+// List in any namespace
+IngressList ingressList = client.network().v1().ingresses().inAnyNamespace().list();
+
+// List with labels
+IngressList ingressList = client.network().v1().ingresses()
+    .inNamespace("default").withLabel("team", "platform").list();
+
+// Apply
+client.network().v1().ingresses().inNamespace("default").resource(ingress).serverSideApply();
+
+// Delete
+client.network().v1().ingresses().inNamespace("default").withName("my-ingress").delete();
+```
+
+</Accordion>
+
+<Accordion title="NetworkPolicy">
+
+NetworkPolicy resources are accessed via `client.network().networkPolicies()`.
+
+**Create a NetworkPolicy**
+
+The following example allows ingress on port 6379 (Redis) from pods labeled `role=frontend` or from namespaces labeled `project=myproject`:
+
+```java
+NetworkPolicy networkPolicy = new NetworkPolicyBuilder()
+    .withNewMetadata()
+        .withName("allow-redis-frontend")
+        .addToLabels("env", "prod")
+    .endMetadata()
+    .withNewSpec()
+        .withNewPodSelector()
+            .addToMatchLabels("role", "db")
+        .endPodSelector()
+        .addToIngress(0,
+            new NetworkPolicyIngressRuleBuilder()
+                .addToFrom(0,
+                    new NetworkPolicyPeerBuilder()
+                        .withNewPodSelector()
+                            .addToMatchLabels("role", "frontend")
+                        .endPodSelector()
+                        .build()
+                )
+                .addToFrom(1,
+                    new NetworkPolicyPeerBuilder()
+                        .withNewNamespaceSelector()
+                            .addToMatchLabels("project", "myproject")
+                        .endNamespaceSelector()
+                        .build()
+                )
+                .addToPorts(0,
+                    new NetworkPolicyPortBuilder()
+                        .withPort(new IntOrString(6379))
+                        .withProtocol("TCP")
+                        .build()
+                )
+                .build()
+        )
+    .endSpec()
+    .build();
+
+client.network().networkPolicies().inNamespace("default").resource(networkPolicy).create();
+```
+
+**List and delete**
+
+```java
+// List all NetworkPolicies
+NetworkPolicyList npList = client.network().networkPolicies().list();
+
+// List with labels
+NetworkPolicyList npList = client.network().networkPolicies()
+    .withLabels(Collections.singletonMap("env", "prod")).list();
+
+// Apply
+client.network().networkPolicies().resource(networkPolicy).serverSideApply();
+
+// Delete
+client.network().networkPolicies().withName("allow-redis-frontend").delete();
+```
+
+</Accordion>
+
+<Accordion title="EndpointSlices">
+
+EndpointSlices are accessed via `client.discovery().v1().endpointSlices()`.
+
+**Create an EndpointSlice**
+
+```java
+EndpointSlice es = new EndpointSliceBuilder()
+    .withNewMetadata()
+        .withName("my-endpoint-slice")
+        .addToLabels("kubernetes.io/service-name", "my-service")
+    .endMetadata()
+    .withAddressType("IPv4")
+    .addNewPort()
+        .withName("http")
+        .withPort(80)
+    .endPort()
+    .addNewEndpoint()
+        .withAddresses("10.1.2.3")
+        .withNewConditions().withReady(true).endConditions()
+        .withHostname("pod-1")
+        .addToTopology("kubernetes.io/hostname", "node-1")
+        .addToTopology("topology.kubernetes.io/zone", "us-west-2a")
+    .endEndpoint()
+    .build();
+
+client.discovery().v1().endpointSlices().inNamespace("default").resource(es).create();
+```
+
+**List, apply, and delete**
+
+```java
+// List EndpointSlices in a namespace
+EndpointSliceList esList = client.discovery().v1().endpointSlices()
+    .inNamespace("default").list();
+
+// List in any namespace
+EndpointSliceList esList = client.discovery().v1().endpointSlices().inAnyNamespace().list();
+
+// List with label selector
+EndpointSliceList esList = client.discovery().v1().endpointSlices()
+    .inNamespace("default").withLabel("kubernetes.io/service-name", "my-service").list();
+
+// Apply
+client.discovery().v1().endpointSlices().inNamespace("default").resource(es).serverSideApply();
+
+// Delete
+client.discovery().v1().endpointSlices().inNamespace("default")
+    .withName("my-endpoint-slice").delete();
+```
+
+**Watch EndpointSlices**
+
+```java
+client.discovery().v1().endpointSlices().inNamespace("default").watch(new Watcher<>() {
+    @Override
+    public void eventReceived(Action action, EndpointSlice resource) {
+        System.out.println(action + ": " + resource.getMetadata().getName());
+    }
+
+    @Override
+    public void onClose(WatcherException cause) { }
+});
+```
+
+</Accordion>
+
+</AccordionGroup>
+
+## Apply a list of networking resources together
+
+Use `client.resourceList()` to apply multiple resources in one call:
+
+```java
+Service service = new ServiceBuilder()
+    .withNewMetadata().withName("my-service").endMetadata()
+    .withNewSpec()
+        .addToSelector("app", "myapp")
+        .addNewPort().withProtocol("TCP").withPort(80).withTargetPort(new IntOrString(8080)).endPort()
+    .endSpec()
+    .build();
+
+Ingress ingress = new IngressBuilder()
+    .withNewMetadata().withName("my-ingress").endMetadata()
+    // ... spec ...
+    .build();
+
+client.resourceList(service, ingress).inNamespace("default").serverSideApply();
+```

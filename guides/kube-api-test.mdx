@@ -1,0 +1,328 @@
+---
+title: "Testing Against a Real API Server"
+description: "Run a lightweight Kubernetes API server and etcd in-process during JUnit 5 tests, without a full cluster — for when the mock server is not enough."
+---
+
+`kube-api-test` starts the real Kubernetes API server and etcd binaries as part of your JUnit 5 test run. Your tests get a genuine Kubernetes API endpoint — CRD registration, admission webhooks, server-side apply, and all other API-server behaviours work exactly as they would in a cluster.
+
+Inspired by [envtest](https://book.kubebuilder.io/reference/envtest.html) from Kubebuilder (Go), `kube-api-test` brings the same approach to Java. Linux, macOS, and Windows are all supported.
+
+<CardGroup cols={2}>
+  <Card title="When to use kube-api-test" icon="server">
+    Use it when your code depends on server-side behaviours: CRD registration, defaulting/validation webhooks, server-side apply merge strategies, or owner-reference garbage collection.
+  </Card>
+  <Card title="When to use the mock server" icon="flask">
+    Use the [mock server](/guides/mock-server) for the vast majority of unit tests. It starts in milliseconds, needs no binary download, and produces fast, deterministic tests.
+  </Card>
+</CardGroup>
+
+---
+
+## How it works
+
+On first use, `kube-api-test` downloads the Kubernetes API server, etcd, and kubectl binaries to `~/.kubeapitest/k8s/[platform-version]`. Subsequent runs reuse the cached binaries. If multiple binary versions are present, the latest is selected unless you pin a specific version.
+
+Client certificates with the group `system:masters` are generated automatically, so the injected client has full cluster-admin access.
+
+<Tip>
+You can use [`setup-envtest`](https://pkg.go.dev/sigs.k8s.io/controller-runtime/tools/setup-envtest) to pre-download binaries for offline environments:
+
+```bash
+setup-envtest use --bin-dir ~/.kubeapitest
+```
+</Tip>
+
+---
+
+## Dependencies
+
+Two artifacts are available depending on how much you want the framework to manage:
+
+<Steps>
+  <Step title="Core module (kubeconfig injection)">
+    Provides `@EnableKubeAPIServer` and `@KubeConfig`. You construct the `KubernetesClient` yourself from the injected kubeconfig YAML.
+
+    <CodeGroup>
+
+    ```xml Maven
+    <dependency>
+        <groupId>io.fabric8</groupId>
+        <artifactId>kube-api-test</artifactId>
+        <version>${fabric8.version}</version>
+        <scope>test</scope>
+    </dependency>
+    ```
+
+    ```groovy Gradle
+    testImplementation "io.fabric8:kube-api-test:${fabric8Version}"
+    ```
+
+    </CodeGroup>
+  </Step>
+  <Step title="Client-inject module (direct client injection)">
+    Adds automatic injection of a fully configured `KubernetesClient` field. Depends on the core module.
+
+    <CodeGroup>
+
+    ```xml Maven
+    <dependency>
+        <groupId>io.fabric8</groupId>
+        <artifactId>kube-api-test-client-inject</artifactId>
+        <version>${fabric8.version}</version>
+        <scope>test</scope>
+    </dependency>
+    ```
+
+    ```groovy Gradle
+    testImplementation "io.fabric8:kube-api-test-client-inject:${fabric8Version}"
+    ```
+
+    </CodeGroup>
+  </Step>
+</Steps>
+
+---
+
+## Basic usage with `@KubeConfig` injection
+
+Annotate your test class with `@EnableKubeAPIServer`. Declare a `static String` field annotated with `@KubeConfig` to receive the kubeconfig YAML. Build the client from it inside each test method.
+
+```java
+import io.fabric8.kubeapitest.junit.EnableKubeAPIServer;
+import io.fabric8.kubeapitest.junit.KubeConfig;
+import io.fabric8.kubernetes.client.Config;
+import io.fabric8.kubernetes.client.KubernetesClientBuilder;
+import org.assertj.core.api.Assertions;
+import org.junit.jupiter.api.Test;
+
+@EnableKubeAPIServer
+class JUnitExtensionSimpleCaseTest {
+
+    // Must be static so the field is shared across all test methods
+    // that run against the same server instance
+    @KubeConfig
+    static String kubeConfigYaml;
+
+    @Test
+    void createAndGetConfigMap() {
+        var client = new KubernetesClientBuilder()
+            .withConfig(Config.fromKubeconfig(kubeConfigYaml))
+            .build();
+
+        var configMap = new ConfigMapBuilder()
+            .withNewMetadata().withName("test-cm").withNamespace("default").endMetadata()
+            .addToData("key", "value")
+            .build();
+
+        client.resource(configMap).create();
+
+        var result = client.resource(configMap).get();
+        Assertions.assertThat(result).isNotNull();
+        Assertions.assertThat(result.getData()).containsEntry("key", "value");
+    }
+}
+```
+
+<Note>
+The `@KubeConfig` field must be `static`. The extension populates it once when the server starts, before any test method runs.
+</Note>
+
+---
+
+## Direct client injection
+
+With `kube-api-test-client-inject` on the classpath, declare a `static KubernetesClient` field. The extension injects a configured client automatically — no `Config.fromKubeconfig(...)` boilerplate needed.
+
+```java
+import io.fabric8.kubeapitest.junit.EnableKubeAPIServer;
+import io.fabric8.kubernetes.client.KubernetesClient;
+import org.junit.jupiter.api.Test;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+@EnableKubeAPIServer
+class JUnitFabric8ClientInjectionTest {
+
+    static KubernetesClient client;
+
+    @Test
+    void testClientInjection() {
+        var configMap = new ConfigMapBuilder()
+            .withNewMetadata().withName("injected-cm").endMetadata()
+            .build();
+
+        client.resource(configMap).create();
+
+        assertThat(client.resource(configMap).get()).isNotNull();
+    }
+}
+```
+
+You can declare both a `static KubernetesClient` and a `@KubeConfig static String` field in the same class — both will be injected.
+
+---
+
+## Per-method server instances
+
+Place `@EnableKubeAPIServer` on individual test methods instead of the class to start a fresh API server for each method. This maximises isolation but increases total test time.
+
+```java
+import io.fabric8.kubeapitest.junit.EnableKubeAPIServer;
+import io.fabric8.kubernetes.client.KubernetesClient;
+import org.junit.jupiter.api.Test;
+
+class JUnitFabric8ClientInjectPerMethodTest {
+
+    // Non-static: a different client is injected for each method
+    KubernetesClient client;
+
+    @Test
+    @EnableKubeAPIServer
+    void firstTest() {
+        // This test gets its own isolated API server instance
+        client.resource(new ConfigMapBuilder()
+            .withNewMetadata().withName("cm-a").endMetadata().build())
+            .create();
+    }
+
+    @Test
+    @EnableKubeAPIServer
+    void secondTest() {
+        // Separate server — "cm-a" from firstTest does not exist here
+        assertThat(client.configMaps().withName("cm-a").get()).isNull();
+    }
+}
+```
+
+<Note>
+When `@EnableKubeAPIServer` is on the class, a single server is shared across all test methods. When it is on a method, a new server starts and stops for that method alone.
+</Note>
+
+---
+
+## Pinning a Kubernetes version
+
+Pass `kubeAPIVersion` to request a specific Kubernetes API server version:
+
+```java
+@EnableKubeAPIServer(kubeAPIVersion = "1.28.0")
+class TargetVersionTest {
+
+    @KubeConfig
+    static String kubeConfigYaml;
+
+    @Test
+    void runsOnSpecificVersion() {
+        var client = new KubernetesClientBuilder()
+            .withConfig(Config.fromKubeconfig(kubeConfigYaml))
+            .build();
+
+        String version = client.getKubernetesVersion().getGitVersion().substring(1);
+        assertThat(version).isEqualTo("1.28.0");
+    }
+}
+```
+
+---
+
+## Using the `KubeAPIServer` API directly
+
+If you need lifecycle control outside of JUnit (for example, in a `@BeforeAll`/`@AfterAll` managed manually, or in a non-JUnit test framework), use `KubeAPIServer` directly:
+
+```java
+import io.fabric8.kubeapitest.KubeAPIServer;
+import io.fabric8.kubernetes.client.Config;
+import io.fabric8.kubernetes.client.KubernetesClientBuilder;
+import org.junit.jupiter.api.Test;
+
+class KubeApiServerTest {
+
+    @Test
+    void apiServerTest() {
+        var kubeApi = new KubeAPIServer();
+        kubeApi.start();
+
+        var client = new KubernetesClientBuilder()
+            .withConfig(Config.fromKubeconfig(kubeApi.getKubeConfigYaml()))
+            .build();
+
+        client.resource(new ConfigMapBuilder()
+            .withNewMetadata().withName("direct-cm").endMetadata()
+            .build())
+            .create();
+
+        var cm = client.configMaps().withName("direct-cm").get();
+        assertThat(cm).isNotNull();
+
+        kubeApi.stop();
+    }
+}
+```
+
+---
+
+## Test isolation and parallel execution
+
+<AccordionGroup>
+  <Accordion title="Test isolation between test classes">
+    Each test class annotated with `@EnableKubeAPIServer` starts its own server instance. Resources created in one class are not visible in another. This means test classes are fully isolated with no shared state between them.
+  </Accordion>
+  <Accordion title="Parallel test execution">
+    Parallel execution is explicitly supported for JUnit 5. Running a separate server instance per test method is the most isolated approach and also makes parallel execution straightforward — there is no shared state to synchronise. In practice this approach reduces total test suite time by over 75% on Linux. Stability on non-Linux platforms may vary.
+  </Accordion>
+  <Accordion title="Resources within a test class">
+    When a single server instance is shared across methods in a class, resources created in one test method are visible in subsequent methods (unless you clean up explicitly). If tests need to be order-independent, either clean up after each test or use per-method `@EnableKubeAPIServer`.
+  </Accordion>
+</AccordionGroup>
+
+---
+
+## Testing admission webhooks
+
+Because `kube-api-test` runs a genuine API server, you can register Kubernetes `MutatingWebhookConfiguration` and `ValidatingWebhookConfiguration` resources and have them called during the test.
+
+```java
+@EnableKubeAPIServer(apiServerFlags = {"--feature-gates=SomeGate=true"})
+class WebhookTest {
+
+    @KubeConfig
+    static String kubeConfigYaml;
+
+    @Test
+    void mutatingWebhookIsInvoked() {
+        var client = new KubernetesClientBuilder()
+            .withConfig(Config.fromKubeconfig(kubeConfigYaml))
+            .build();
+
+        // Register your webhook server and MutatingWebhookConfiguration,
+        // then create resources and assert mutations were applied.
+    }
+}
+```
+
+<Tip>
+Use the `apiServerFlags` attribute of `@EnableKubeAPIServer` to pass arbitrary flags to the API server binary — useful for enabling feature gates or adjusting admission plug-in configuration.
+</Tip>
+
+---
+
+## Configuration reference
+
+All configuration options are documented in `KubeAPIServerConfig`. Options that cannot be expressed through the annotation can be passed to `KubeAPIServer` programmatically or set via environment variables using `KubeAPIServerConfigBuilder`.
+
+| Annotation attribute | Description | Default |
+|---|---|---|
+| `kubeAPIVersion` | Kubernetes version to use (e.g. `"1.28.0"`). | Latest available binary |
+| `apiServerFlags` | Extra flags passed directly to the API server binary. | `{}` |
+| `updateKubeConfigFile` | Write the generated kubeconfig into `~/.kube/config`. Cleaned up on stop. | `false` |
+
+<Warning>
+Setting `updateKubeConfigFile = true` modifies your user kubeconfig. Avoid this in shared CI environments where concurrent test runs might interfere with each other.
+</Warning>
+
+---
+
+## Further reading
+
+- [Mock Server for Testing](/guides/mock-server) — faster alternative for most unit tests
+- Source: `junit/kube-api-test/core/src/test/java/io/fabric8/kubeapitest/sample/` — runnable sample tests

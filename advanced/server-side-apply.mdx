@@ -1,0 +1,290 @@
+---
+title: "Server-Side Apply"
+description: "Use Kubernetes Server-Side Apply to declaratively manage resources with precise field ownership tracking."
+---
+
+**Server-Side Apply (SSA)** is a Kubernetes API mechanism that moves the apply logic from the client to the API server. The server tracks which fields each actor ("field manager") owns, merges changes intelligently, and can detect and report conflicts when multiple actors try to own the same field.
+
+## When to Use Server-Side Apply
+
+<CardGroup cols={2}>
+  <Card title="Use Server-Side Apply when..." icon="check">
+    - You are building a controller or operator that reconciles desired state.
+    - You want declarative apply semantics (create-or-update in one call).
+    - You need precise field ownership tracking across multiple managers.
+    - You want to replace `createOrReplace()` with a supported, well-defined semantic.
+  </Card>
+  <Card title="Prefer other approaches when..." icon="x">
+    - You are making a narrow update to a single field (use `patch()` or `edit()`).
+    - You need to guarantee atomic read-modify-write (use `update()` with `resourceVersion`).
+    - You are only creating a resource that doesn't exist yet (use `create()`).
+  </Card>
+</CardGroup>
+
+---
+
+## Basic Usage
+
+The simplest call: create or update a resource, letting the API server merge fields:
+
+```java
+// Build the desired state
+Deployment desired = new DeploymentBuilder()
+    .withNewMetadata()
+        .withName("my-app")
+        .withNamespace("default")
+    .endMetadata()
+    .withNewSpec()
+        .withReplicas(3)
+        .withNewSelector()
+            .addToMatchLabels("app", "my-app")
+        .endSelector()
+        .withNewTemplate()
+            .withNewMetadata()
+                .addToLabels("app", "my-app")
+            .endMetadata()
+            .withNewSpec()
+                .addNewContainer()
+                    .withName("app")
+                    .withImage("my-app:1.0.0")
+                .endContainer()
+            .endSpec()
+        .endTemplate()
+    .endSpec()
+    .build();
+
+// Apply — creates if absent, patches owned fields if present
+Deployment result = client.apps().deployments()
+    .inNamespace("default")
+    .resource(desired)
+    .serverSideApply();
+```
+
+<Note>
+`serverSideApply()` only manages the fields you specify. Fields owned by other managers (for example, the HPA controller managing `spec.replicas`) are left untouched unless you claim ownership with `forceConflicts()`.
+</Note>
+
+---
+
+## Field Manager
+
+Every SSA request is attributed to a **field manager** — a string identifier that records who owns each field. By default Fabric8 uses `"fabric8"` as the manager name. You can customise it:
+
+```java
+Deployment result = client.apps().deployments()
+    .inNamespace("default")
+    .resource(desired)
+    .fieldManager("my-controller")
+    .serverSideApply();
+```
+
+Setting a meaningful field manager name makes it easy to identify which controller owns which fields when inspecting `metadata.managedFields`.
+
+---
+
+## Resolving Conflicts with forceConflicts
+
+When another manager already owns a field you are trying to set, the API server returns a `409 Conflict`. Use `forceConflicts()` to take ownership of those fields:
+
+```java
+Deployment result = client.apps().deployments()
+    .inNamespace("default")
+    .resource(desired)
+    .fieldManager("my-controller")
+    .forceConflicts()
+    .serverSideApply();
+```
+
+<Warning>
+Only use `forceConflicts()` deliberately. Forcing ownership from another manager (for example, a user who manually set a field via `kubectl`) may override intentional manual changes.
+
+A common safe pattern is to use `forceConflicts()` in controllers where you always want your desired state to win:
+
+```java
+// Recommended pattern for controllers
+resource.forceConflicts().serverSideApply();
+```
+</Warning>
+
+---
+
+## Using the Generic Resource API
+
+SSA works with the generic `client.resource()` API, which is useful when working with arbitrary resource objects or YAML loaded at runtime:
+
+```java
+// Load from YAML and apply
+HasMetadata resource = client.load(new FileInputStream("deployment.yaml")).item();
+client.resource(resource).serverSideApply();
+
+// Apply a dynamically constructed resource
+Pod pod = new PodBuilder()
+    .withNewMetadata()
+        .withName("my-pod")
+        .withNamespace("default")
+    .endMetadata()
+    .withNewSpec()
+        .addNewContainer()
+            .withName("nginx")
+            .withImage("nginx:latest")
+        .endContainer()
+    .endSpec()
+    .build();
+
+Pod applied = client.resource(pod).inNamespace("default").serverSideApply();
+
+// Apply and then wait for readiness
+Pod ready = client.pods().resource(applied).waitUntilReady(60, TimeUnit.SECONDS);
+```
+
+---
+
+## Applying a List of Resources
+
+Apply multiple resources in a single call using `resourceList()`:
+
+```java
+Service service = new ServiceBuilder()
+    .withNewMetadata().withName("my-service").endMetadata()
+    .withNewSpec()
+        .addToSelector("app", "my-app")
+        .addNewPort().withPort(80).withTargetPort(new IntOrString(8080)).endPort()
+    .endSpec()
+    .build();
+
+ConfigMap configMap = new ConfigMapBuilder()
+    .withNewMetadata().withName("my-config").endMetadata()
+    .addToData("key", "value")
+    .build();
+
+KubernetesList list = new KubernetesListBuilder()
+    .withItems(deployment, service, configMap)
+    .build();
+
+client.resourceList(list).inNamespace("default").serverSideApply();
+```
+
+---
+
+## Dry Run Mode
+
+Test what the API server *would* do without actually committing changes. The server validates the request and returns the computed result, but makes no modifications:
+
+```java
+Deployment dryRunResult = client.apps().deployments()
+    .inNamespace("default")
+    .resource(desired)
+    .dryRun()
+    .serverSideApply();
+
+// dryRunResult reflects what the final object would look like,
+// but no change was made to the cluster.
+System.out.println("Would set replicas to: " +
+    dryRunResult.getSpec().getReplicas());
+```
+
+---
+
+## Comparing Apply Strategies
+
+<Accordion title="createOrReplace() — deprecated">
+`createOrReplace()` was an early Fabric8 convenience method that attempted a `POST` (create) and fell back to `PUT` (replace) on a 409 Conflict. It has been **deprecated** because:
+
+- It performs an unconditional replace, overwriting any fields set by other managers.
+- It has confusing semantics around `resourceVersion` locking.
+- The underlying behavior differs from `kubectl apply`.
+
+**Migration:** Replace `createOrReplace()` with `serverSideApply()` or `createOr(NonDeletingOperation::update)`:
+
+```java
+// Old (deprecated)
+client.apps().deployments().inNamespace("default").resource(deployment).createOrReplace();
+
+// New — server-side apply (recommended)
+client.apps().deployments().inNamespace("default").resource(deployment).serverSideApply();
+
+// Alternative — create-or-update without SSA semantics
+client.apps().deployments().inNamespace("default").resource(deployment)
+    .unlock()
+    .createOr(NonDeletingOperation::update);
+```
+</Accordion>
+
+<Accordion title="apply() — SSA via APPLY_PATCH type">
+For advanced use cases, you can issue an SSA patch explicitly using the `PatchType.APPLY_PATCH` type. This is equivalent to `serverSideApply()` but allows you to pass a raw JSON/YAML patch string:
+
+```java
+String patchJson = "{\"apiVersion\":\"apps/v1\",\"kind\":\"Deployment\","
+    + "\"metadata\":{\"name\":\"my-app\",\"namespace\":\"default\"},"
+    + "\"spec\":{\"replicas\":5}}";
+
+Deployment result = client.apps().deployments()
+    .inNamespace("default")
+    .withName("my-app")
+    .patch(PatchType.APPLY_PATCH, patchJson);
+```
+</Accordion>
+
+<Accordion title="update() — optimistic locking">
+`update()` performs a full `PUT` with the current `resourceVersion`. It replaces the entire resource and will fail with a 409 if another actor has modified the resource since you read it.
+
+Use `update()` when:
+- You need to replace every field explicitly.
+- You want strict optimistic locking.
+
+```java
+Deployment current = client.apps().deployments()
+    .inNamespace("default").withName("my-app").get();
+
+// Modify the copy
+current.getSpec().setReplicas(5);
+
+// PUT — fails if resourceVersion has changed
+Deployment updated = client.apps().deployments()
+    .inNamespace("default")
+    .resource(current)
+    .update();
+```
+</Accordion>
+
+### Summary Table
+
+| Method | HTTP verb | Field ownership | Conflict handling | Recommended for |
+|--------|-----------|-----------------|-------------------|-----------------|
+| `serverSideApply()` | `PATCH` (SSA) | Server tracks per-field | Returns 409; use `forceConflicts()` | Controllers, operators, declarative management |
+| `createOr(update)` | `POST` / `PUT` | Full replace | Retries with latest `resourceVersion` | Simple create-or-update without SSA |
+| `update()` | `PUT` | Full replace | Fails on stale `resourceVersion` | Explicit full resource replacement |
+| `patch()` | `PATCH` (merge) | None | Overwrites silently | Narrow targeted field changes |
+| `createOrReplace()` | `POST` / `PUT` | Full replace | Retries (deprecated behavior) | **Deprecated — avoid** |
+
+---
+
+## Important Caveats
+
+<Warning>
+**Do not apply objects obtained from the informer cache directly.** Cache objects have `managedFields` and `resourceVersion` populated. Passing them to `serverSideApply()` will incorrectly claim ownership of every field.
+
+Instead, construct a fresh object containing only the fields your manager owns:
+
+```java
+// Wrong — applies an object from cache with all fields set
+Deployment fromCache = informer.getStore().getByKey("default/my-app");
+client.resource(fromCache).serverSideApply(); // DO NOT do this
+
+// Correct — build only the desired state
+Deployment desired = new DeploymentBuilder()
+    .withNewMetadata()
+        .withName("my-app")
+        .withNamespace("default")
+    .endMetadata()
+    .withNewSpec()
+        .withReplicas(3)
+    .endSpec()
+    .build();
+client.resource(desired).serverSideApply();
+```
+</Warning>
+
+<Note>
+SSA may create vacuous (no-op) resource revisions for certain resource types due to an upstream Kubernetes bug. If your controller reacts to all `MODIFIED` events, you should filter out events where `oldObj` and `newObj` are semantically identical. The [java-operator-sdk](https://github.com/java-operator-sdk/java-operator-sdk) handles this automatically.
+</Note>

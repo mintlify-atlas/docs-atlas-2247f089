@@ -1,0 +1,350 @@
+---
+title: "Configuration & Storage"
+description: "Manage ConfigMaps, Secrets, PersistentVolumes, PersistentVolumeClaims, and VolumeSnapshots using the Fabric8 Kubernetes Client fluent DSL."
+---
+
+Fabric8 provides first-class support for Kubernetes configuration and storage resources. ConfigMaps and Secrets manage application configuration; PersistentVolumes and PersistentVolumeClaims handle durable storage.
+
+<AccordionGroup>
+
+<Accordion title="ConfigMaps">
+
+ConfigMaps are accessed via `client.configMaps()`.
+
+**Create a ConfigMap**
+
+```java
+ConfigMap configMap = new ConfigMapBuilder()
+    .withNewMetadata().withName("app-config").endMetadata()
+    .addToData("database.host", "postgres.default.svc.cluster.local")
+    .addToData("database.port", "5432")
+    .addToData("feature.flags", "enableNewUI=true\nenableMetrics=false")
+    .build();
+
+client.configMaps().inNamespace("default").resource(configMap).create();
+```
+
+**Get and read ConfigMap data**
+
+```java
+// Get the ConfigMap
+ConfigMap cm = client.configMaps().inNamespace("default").withName("app-config").get();
+
+// Read individual keys
+Map<String, String> data = cm.getData();
+String dbHost = data.get("database.host");
+String port = data.get("database.port");
+```
+
+**Update a ConfigMap**
+
+```java
+// Add or update a key
+client.configMaps().inNamespace("default").withName("app-config").edit(
+    c -> new ConfigMapBuilder(c).addToData("log.level", "INFO").build()
+);
+```
+
+**Apply (create or update)**
+
+```java
+client.configMaps().inNamespace("default").resource(configMap).serverSideApply();
+```
+
+**List ConfigMaps**
+
+```java
+// List in a namespace
+ConfigMapList cmList = client.configMaps().inNamespace("default").list();
+
+// List in any namespace
+ConfigMapList cmList = client.configMaps().inAnyNamespace().list();
+
+// List with label selector
+ConfigMapList cmList = client.configMaps().inNamespace("default")
+    .withLabel("app", "myapp").list();
+```
+
+**Delete**
+
+```java
+client.configMaps().inNamespace("default").withName("app-config").delete();
+```
+
+**Watch**
+
+```java
+client.configMaps().inNamespace("default").watch(new Watcher<>() {
+    @Override
+    public void eventReceived(Action action, ConfigMap resource) {
+        System.out.println(action + ": " + resource.getMetadata().getName());
+    }
+
+    @Override
+    public void onClose(WatcherException cause) { }
+});
+```
+
+**Load from YAML**
+
+```java
+ConfigMap cm = client.configMaps().load(new FileInputStream("configmap.yaml")).item();
+```
+
+</Accordion>
+
+<Accordion title="Secrets">
+
+Secrets are accessed via `client.secrets()`. Secret `data` values are base64-encoded by Kubernetes.
+
+<Warning>
+Avoid logging or printing Secret values. Handle them as sensitive data throughout your application.
+</Warning>
+
+**Create a Secret**
+
+```java
+// Values are base64-encoded automatically by the API server when using stringData,
+// or you can pre-encode them yourself and use the data field.
+Secret secret = new SecretBuilder()
+    .withNewMetadata().withName("db-credentials").endMetadata()
+    .withType("Opaque")
+    .addToStringData("username", "admin")
+    .addToStringData("password", "s3cr3t!")
+    .build();
+
+client.secrets().inNamespace("default").resource(secret).create();
+```
+
+**Using the `data` field with pre-encoded values**
+
+```java
+import java.util.Base64;
+
+String encodedUser = Base64.getEncoder().encodeToString("admin".getBytes());
+String encodedPass = Base64.getEncoder().encodeToString("s3cr3t!".getBytes());
+
+Secret secret = new SecretBuilder()
+    .withNewMetadata().withName("db-credentials").endMetadata()
+    .withType("Opaque")
+    .addToData("username", encodedUser)
+    .addToData("password", encodedPass)
+    .build();
+
+client.secrets().inNamespace("default").resource(secret).create();
+```
+
+**Get and decode Secret data**
+
+```java
+Secret secret = client.secrets().inNamespace("default").withName("db-credentials").get();
+
+// Data values are base64-encoded strings
+Map<String, String> data = secret.getData();
+String encodedUsername = data.get("username");
+String username = new String(Base64.getDecoder().decode(encodedUsername));
+```
+
+**Update a Secret**
+
+```java
+client.secrets().inNamespace("default").withName("db-credentials").edit(
+    s -> new SecretBuilder(s).withType("Opaque").build()
+);
+```
+
+**Apply (create or update)**
+
+```java
+client.secrets().inNamespace("default").resource(secret).serverSideApply();
+```
+
+**List Secrets**
+
+```java
+// List in a namespace
+SecretList secretList = client.secrets().inNamespace("default").list();
+
+// List in any namespace
+SecretList secretList = client.secrets().inAnyNamespace().list();
+
+// List with label selector
+SecretList secretList = client.secrets().inNamespace("default")
+    .withLabel("managed-by", "vault-agent").list();
+```
+
+**Delete**
+
+```java
+client.secrets().inNamespace("default").withName("db-credentials").delete();
+```
+
+**Watch**
+
+```java
+client.secrets().inNamespace("default").watch(new Watcher<>() {
+    @Override
+    public void eventReceived(Action action, Secret resource) {
+        System.out.println(action + ": " + resource.getMetadata().getName());
+    }
+
+    @Override
+    public void onClose(WatcherException cause) { }
+});
+```
+
+</Accordion>
+
+<Accordion title="PersistentVolumes">
+
+PersistentVolumes are cluster-scoped resources accessed via `client.persistentVolumes()`.
+
+**Create a PersistentVolume**
+
+```java
+PersistentVolume pv = new PersistentVolumeBuilder()
+    .withNewMetadata().withName("local-pv-500gi").endMetadata()
+    .withNewSpec()
+        .addToCapacity(Collections.singletonMap("storage", new Quantity("500Gi")))
+        .withAccessModes("ReadWriteOnce")
+        .withPersistentVolumeReclaimPolicy("Retain")
+        .withStorageClassName("local-storage")
+        .withNewLocal().withPath("/mnt/disks/vol1").endLocal()
+        .withNewNodeAffinity()
+            .withNewRequired()
+                .addNewNodeSelectorTerm()
+                    .withMatchExpressions(Arrays.asList(
+                        new NodeSelectorRequirementBuilder()
+                            .withKey("kubernetes.io/hostname")
+                            .withOperator("In")
+                            .withValues("worker-node-1")
+                            .build()
+                    ))
+                .endNodeSelectorTerm()
+            .endRequired()
+        .endNodeAffinity()
+    .endSpec()
+    .build();
+
+client.persistentVolumes().resource(pv).create();
+```
+
+**Get, list, and delete**
+
+```java
+// Get
+PersistentVolume pv = client.persistentVolumes().withName("local-pv-500gi").get();
+
+// List all PVs
+PersistentVolumeList pvList = client.persistentVolumes().list();
+
+// List with labels
+PersistentVolumeList pvList = client.persistentVolumes()
+    .withLabel("type", "local").list();
+
+// Apply
+client.persistentVolumes().resource(pv).serverSideApply();
+
+// Delete
+client.persistentVolumes().withName("local-pv-500gi").delete();
+```
+
+**Load from YAML**
+
+```java
+PersistentVolume pv = client.persistentVolumes()
+    .load(new FileInputStream("pv.yaml")).item();
+```
+
+</Accordion>
+
+<Accordion title="PersistentVolumeClaims">
+
+PersistentVolumeClaims are accessed via `client.persistentVolumeClaims()`.
+
+**Create a PVC**
+
+```java
+PersistentVolumeClaim pvc = new PersistentVolumeClaimBuilder()
+    .withNewMetadata().withName("my-data-pvc").endMetadata()
+    .withNewSpec()
+        .withStorageClassName("standard")
+        .withAccessModes("ReadWriteOnce")
+        .withNewResources()
+            .addToRequests("storage", new Quantity("10Gi"))
+        .endResources()
+    .endSpec()
+    .build();
+
+client.persistentVolumeClaims().inNamespace("default").resource(pvc).create();
+```
+
+**Get, list, and delete**
+
+```java
+// Get
+PersistentVolumeClaim pvc = client.persistentVolumeClaims()
+    .inNamespace("default").withName("my-data-pvc").get();
+
+// List in a namespace
+PersistentVolumeClaimList pvcList = client.persistentVolumeClaims()
+    .inNamespace("default").list();
+
+// List in any namespace
+PersistentVolumeClaimList pvcList = client.persistentVolumeClaims().inAnyNamespace().list();
+
+// List with labels
+PersistentVolumeClaimList pvcList = client.persistentVolumeClaims()
+    .inNamespace("default").withLabel("app", "database").list();
+
+// Apply
+client.persistentVolumeClaims().inNamespace("default").resource(pvc).serverSideApply();
+
+// Delete
+client.persistentVolumeClaims().inNamespace("default").withName("my-data-pvc").delete();
+```
+
+**Load from YAML**
+
+```java
+PersistentVolumeClaim pvc = client.persistentVolumeClaims()
+    .load(new FileInputStream("pvc.yaml")).item();
+```
+
+<Note>
+A PVC in `Pending` state means no suitable PersistentVolume was found. Check that your StorageClass name and access modes match an available PV.
+</Note>
+
+</Accordion>
+
+</AccordionGroup>
+
+## Apply configuration and storage resources together
+
+Use `client.resourceList()` to apply multiple resources atomically:
+
+```java
+ConfigMap config = new ConfigMapBuilder()
+    .withNewMetadata().withName("app-config").endMetadata()
+    .addToData("port", "8080")
+    .build();
+
+PersistentVolumeClaim pvc = new PersistentVolumeClaimBuilder()
+    .withNewMetadata().withName("app-data").endMetadata()
+    .withNewSpec()
+        .withStorageClassName("standard")
+        .withAccessModes("ReadWriteOnce")
+        .withNewResources().addToRequests("storage", new Quantity("5Gi")).endResources()
+    .endSpec()
+    .build();
+
+client.resourceList(config, pvc).inNamespace("default").serverSideApply();
+```
+
+## Load multiple resources from a single YAML file
+
+```java
+// A YAML file with multiple documents (separated by ---)
+KubernetesList resources = client.load(new FileInputStream("config-and-storage.yaml")).get();
+client.resourceList(resources).inNamespace("default").serverSideApply();
+```

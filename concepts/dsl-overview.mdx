@@ -1,0 +1,352 @@
+---
+title: "DSL Overview"
+description: "How the Fabric8 Kubernetes Client fluent DSL works, including API group structure, namespace scoping, label and field selectors, and resource loading."
+---
+
+The Fabric8 Kubernetes Client exposes a fluent Domain-Specific Language (DSL) that mirrors the structure of the Kubernetes API. Every operation is a chain of method calls that progressively narrows the scope — from API group to resource kind, to namespace, to a specific resource name — before invoking a terminal operation such as `get()`, `list()`, `create()`, or `delete()`.
+
+## The Fluent DSL Pattern
+
+Each call in the chain returns a more specific object that offers only the operations that make sense at that point:
+
+```java
+// Full chain: group → resource kind → namespace → name → terminal operation
+Deployment deploy = client
+    .apps()                          // AppsAPIGroupDSL
+    .deployments()                   // MixedOperation<Deployment, ...>
+    .inNamespace("production")       // NonNamespaceOperation<Deployment, ...>
+    .withName("my-api")              // RollableScalableResource<Deployment>
+    .get();                          // Deployment (terminal)
+```
+
+The same pattern applies uniformly to every resource type, so once you know it for Pods you know it for Deployments, Jobs, ConfigMaps, and any custom resource.
+
+## API Group Structure
+
+Kubernetes resources are organised into API groups. The DSL entry points mirror those groups exactly.
+
+<CardGroup cols={2}>
+  <Card title="Core (v1)" icon="cube">
+    Direct methods on `client`:
+
+    `client.pods()` · `client.services()` · `client.configMaps()` · `client.secrets()` · `client.namespaces()` · `client.nodes()` · `client.persistentVolumes()` · `client.persistentVolumeClaims()` · `client.serviceAccounts()` · `client.replicationControllers()` · `client.resourceQuotas()` · `client.endpoints()` · `client.limitRanges()`
+  </Card>
+  <Card title="apps/v1" icon="layer-group">
+    Accessed via `client.apps()`:
+
+    `client.apps().deployments()` · `client.apps().statefulSets()` · `client.apps().replicaSets()` · `client.apps().daemonSets()`
+  </Card>
+  <Card title="batch/v1" icon="clock">
+    Accessed via `client.batch()`:
+
+    `client.batch().jobs()` · `client.batch().cronjobs()`
+  </Card>
+  <Card title="networking.k8s.io/v1" icon="network-wired">
+    Accessed via `client.network()`:
+
+    `client.network().networkPolicies()` · `client.network().v1().ingresses()`
+  </Card>
+  <Card title="rbac.authorization.k8s.io/v1" icon="shield">
+    Accessed via `client.rbac()`:
+
+    `client.rbac().roles()` · `client.rbac().roleBindings()` · `client.rbac().clusterRoles()` · `client.rbac().clusterRoleBindings()`
+  </Card>
+  <Card title="autoscaling, storage, policy…" icon="sliders">
+    `client.autoscaling()` · `client.storage()` · `client.policy()` · `client.certificates()` · `client.authorization()` · `client.authentication()` · `client.scheduling()` · `client.discovery()` · `client.apiextensions()` · `client.top()`
+  </Card>
+</CardGroup>
+
+## Namespace Scoping
+
+### Single Namespace
+
+Use `inNamespace(String)` to scope all operations to one namespace:
+
+```java
+// List all Pods in the "default" namespace
+PodList pods = client.pods().inNamespace("default").list();
+
+// Get a specific Service
+Service svc = client.services()
+    .inNamespace("production")
+    .withName("frontend")
+    .get();
+
+// List Deployments in a specific namespace
+DeploymentList deploys = client.apps()
+    .deployments()
+    .inNamespace("staging")
+    .list();
+```
+
+### All Namespaces
+
+Use `inAnyNamespace()` to search across every namespace in the cluster:
+
+```java
+// List all Pods across all namespaces
+PodList allPods = client.pods().inAnyNamespace().list();
+
+// List all Services across all namespaces
+ServiceList allServices = client.services().inAnyNamespace().list();
+
+// Watch events across all namespaces
+client.events().inAnyNamespace().watch(new Watcher<>() {
+    @Override
+    public void eventReceived(Action action, Event resource) {
+        System.out.println("event " + action.name() + " " + resource.toString());
+    }
+
+    @Override
+    public void onClose(WatcherException cause) { }
+});
+```
+
+## Label Selectors
+
+Filter resources by labels using `withLabel()`, `withLabels()`, or `withLabelSelector()`.
+
+```java
+// Single label key=value
+PodList podList = client.pods()
+    .inNamespace("default")
+    .withLabel("app", "nginx")
+    .list();
+
+// Multiple labels (AND)
+PodList podList = client.pods()
+    .inNamespace("default")
+    .withLabel("app", "nginx")
+    .withLabel("env", "production")
+    .list();
+
+// Map of labels
+Map<String, String> labels = new HashMap<>();
+labels.put("app", "nginx");
+labels.put("tier", "frontend");
+PodList podList = client.pods()
+    .inNamespace("default")
+    .withLabels(labels)
+    .list();
+
+// Exclude resources with a label
+PodList podList = client.pods()
+    .inNamespace("default")
+    .withoutLabel("env", "test")
+    .list();
+
+// Label "in" selector
+PodList podList = client.pods()
+    .inNamespace("default")
+    .withLabelIn("env", "staging", "production")
+    .list();
+
+// Label "not in" selector
+PodList podList = client.pods()
+    .inNamespace("default")
+    .withLabelNotIn("env", "test", "dev")
+    .list();
+```
+
+## Field Selectors
+
+Filter resources by field values (only fields that the API server supports as field selectors):
+
+```java
+// Pods in Running phase
+PodList runningPods = client.pods()
+    .inNamespace("default")
+    .withField("status.phase", "Running")
+    .list();
+
+// Field selector with exclusion
+PodList pods = client.pods()
+    .inNamespace("default")
+    .withoutField("status.phase", "Failed")
+    .list();
+
+// Multiple field selectors
+PodList pods = client.pods()
+    .inNamespace("default")
+    .withField("status.phase", "Running")
+    .withField("spec.nodeName", "node-1")
+    .list();
+```
+
+## Chaining Examples
+
+The DSL is designed to be read as a sentence describing the operation:
+
+```java
+// "From the apps group, get the deployment named 'backend' in namespace 'production'"
+Deployment backend = client.apps()
+    .deployments()
+    .inNamespace("production")
+    .withName("backend")
+    .get();
+
+// "From batch, list all jobs in namespace 'jobs' with label tier=etl"
+JobList etlJobs = client.batch()
+    .jobs()
+    .inNamespace("jobs")
+    .withLabel("tier", "etl")
+    .list();
+
+// "Scale the StatefulSet 'postgres' in 'data' to 3 replicas"
+client.apps()
+    .statefulSets()
+    .inNamespace("data")
+    .withName("postgres")
+    .scale(3);
+
+// "Delete the ConfigMap 'app-config' in namespace 'default'"
+client.configMaps()
+    .inNamespace("default")
+    .withName("app-config")
+    .delete();
+```
+
+## Loading Resources from Files, URLs, and Streams
+
+The client can load Kubernetes manifests from various sources and work with them using the same DSL operations.
+
+<Tabs>
+  <Tab title="From File Path">
+    ```java
+    // Load from file path string
+    Pod pod = client.pods()
+        .load("/path/to/pod.yaml")
+        .item();
+
+    // Load from java.io.File
+    Pod pod = client.pods()
+        .load(new File("/path/to/pod.yaml"))
+        .item();
+
+    // Load and fetch the live version from the server
+    Pod livePod = client.load("/path/to/pod.yaml")
+        .fromServer()
+        .get();
+    ```
+  </Tab>
+  <Tab title="From InputStream">
+    ```java
+    // Load a Pod from a YAML file stream
+    try (FileInputStream fis = new FileInputStream("pod.yaml")) {
+        Pod pod = client.pods().load(fis).item();
+    }
+
+    // Load a Deployment from classpath
+    Deployment deploy = client.apps()
+        .deployments()
+        .load(getClass().getResourceAsStream("/manifests/deployment.yaml"))
+        .item();
+    ```
+  </Tab>
+  <Tab title="From String / Raw YAML">
+    ```java
+    String podYaml = """
+        apiVersion: v1
+        kind: Pod
+        metadata:
+          name: my-pod
+          namespace: default
+        spec:
+          containers:
+          - name: nginx
+            image: nginx:latest
+        """;
+
+    // Load from YAML string and apply to cluster
+    client.resource(podYaml).inNamespace("default").serverSideApply();
+    ```
+  </Tab>
+  <Tab title="From URL">
+    ```java
+    // Load directly from a URL
+    Pod refreshed = client.load(new URL("https://example.com/pod.yaml"))
+        .fromServer()
+        .get();
+    ```
+  </Tab>
+</Tabs>
+
+## Using `client.resource()` with Existing Objects
+
+When you already have a `HasMetadata` object (e.g. received from a watch or built with a builder), pass it directly to `client.resource()`:
+
+```java
+// Received from an external source
+Pod externalPod = someThirdPartyCodeThatCreatesAPod();
+
+// Delete it
+client.resource(externalPod).delete();
+
+// Or apply it
+client.resource(externalPod).serverSideApply();
+
+// Or wait for it to become ready
+client.pods().resource(externalPod).waitUntilReady(2, TimeUnit.MINUTES);
+```
+
+## Generic and Typeless Access
+
+For resource kinds not covered by the typed DSL, or for custom resources without a Java model:
+
+```java
+// By apiVersion and kind (client will look up details from the API server)
+MixedOperation<GenericKubernetesResource, GenericKubernetesResourceList, Resource<GenericKubernetesResource>>
+    myResources = client.genericKubernetesResources("example.com/v1", "MyWidget");
+
+GenericKubernetesResource widget = myResources
+    .inNamespace("default")
+    .withName("widget-1")
+    .get();
+
+// With explicit ResourceDefinitionContext
+ResourceDefinitionContext context = new ResourceDefinitionContext.Builder()
+    .withGroup("example.com")
+    .withVersion("v1")
+    .withPlural("mywidgets")
+    .withNamespaced(true)
+    .build();
+
+GenericKubernetesResource widget = client
+    .genericKubernetesResources(context)
+    .inNamespace("default")
+    .withName("widget-1")
+    .get();
+```
+
+For typed custom resources, define a POJO and use `client.resources()`:
+
+```java
+@Group("stable.example.com")
+@Version("v1")
+public class CronTab extends CustomResource<CronTabSpec, CronTabStatus> implements Namespaced {}
+
+// Typed client for CronTab
+MixedOperation<CronTab, KubernetesResourceList<CronTab>, Resource<CronTab>> cronTabs =
+    client.resources(CronTab.class);
+
+CronTab ct = cronTabs.inNamespace("default").withName("my-cron-object").get();
+```
+
+## Pagination
+
+For large clusters, use `ListOptions` to paginate results:
+
+```java
+// First page of 5
+PodList page1 = client.pods()
+    .inNamespace("default")
+    .list(new ListOptionsBuilder().withLimit(5L).build());
+
+// Next page using the continue token
+PodList page2 = client.pods()
+    .inNamespace("default")
+    .list(new ListOptionsBuilder()
+        .withLimit(5L)
+        .withContinue(page1.getMetadata().getContinue())
+        .build());
+```

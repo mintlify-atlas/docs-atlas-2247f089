@@ -1,0 +1,444 @@
+---
+title: "Custom Resources"
+description: "Define, register, and interact with Kubernetes Custom Resources using the Fabric8 typed and typeless APIs, including CRD generation and watching."
+---
+
+Fabric8 provides two complementary APIs for working with Custom Resources:
+
+- **Typed API** — Define a Java class that extends `CustomResource<Spec, Status>`, annotate it, and use `client.resources(MyResource.class)` for a strongly-typed client.
+- **Typeless API** — Work with `GenericKubernetesResource` when you don't have (or don't want) a Java class for the CRD.
+
+## Defining a typed custom resource
+
+Every typed custom resource extends `CustomResource<Spec, Status>` and carries annotations that describe the Kubernetes API group, version, kind, and plural name.
+
+### Namespaced custom resource
+
+Implement the `Namespaced` marker interface to declare that the resource lives within a namespace.
+
+```java
+import io.fabric8.kubernetes.api.model.Namespaced;
+import io.fabric8.kubernetes.client.CustomResource;
+import io.fabric8.kubernetes.model.annotation.Group;
+import io.fabric8.kubernetes.model.annotation.Kind;
+import io.fabric8.kubernetes.model.annotation.Plural;
+import io.fabric8.kubernetes.model.annotation.ShortNames;
+import io.fabric8.kubernetes.model.annotation.Version;
+
+@Group("stable.example.com")
+@Version("v1")
+@Kind("CronTab")
+@Plural("crontabs")
+@ShortNames("ct")
+public class CronTab extends CustomResource<CronTabSpec, CronTabStatus> implements Namespaced {
+    // No extra code required — the base class handles serialization
+}
+```
+
+The spec and status classes are plain POJOs:
+
+```java
+public class CronTabSpec {
+    private String cronSpec;
+    private String image;
+    private int replicas;
+
+    // getters and setters
+    public String getCronSpec() { return cronSpec; }
+    public void setCronSpec(String cronSpec) { this.cronSpec = cronSpec; }
+
+    public String getImage() { return image; }
+    public void setImage(String image) { this.image = image; }
+
+    public int getReplicas() { return replicas; }
+    public void setReplicas(int replicas) { this.replicas = replicas; }
+}
+
+public class CronTabStatus {
+    private int replicas;
+    private String labelSelector;
+
+    // getters and setters
+    public int getReplicas() { return replicas; }
+    public void setReplicas(int replicas) { this.replicas = replicas; }
+}
+```
+
+### Cluster-scoped custom resource
+
+Omit `implements Namespaced` — the client will treat the resource as cluster-scoped.
+
+```java
+@Group("config.example.com")
+@Version("v1")
+@Kind("ClusterConfig")
+@Plural("clusterconfigs")
+public class ClusterConfig extends CustomResource<ClusterConfigSpec, ClusterConfigStatus> {
+    // No Namespaced — this is cluster-scoped
+}
+```
+
+<Note>
+If you omit `implements Namespaced`, calls to `.inNamespace()` are ignored and the resource is treated as cluster-scoped. Always add `implements Namespaced` for namespaced CRDs.
+</Note>
+
+### Available annotations
+
+| Annotation | Required | Description |
+|---|---|---|
+| `@Group` | Yes | The API group, e.g. `stable.example.com` |
+| `@Version` | Yes | The API version, e.g. `v1` or `v1beta1` |
+| `@Kind` | No | Defaults to the class name |
+| `@Plural` | No | Defaults to lowercase kind + `s` |
+| `@ShortNames` | No | Short aliases, e.g. `ct` for `CronTab` |
+
+## CRUD with the typed API
+
+Once your class is defined, get a typed client with `client.resources(MyResource.class)`:
+
+```java
+MixedOperation<CronTab, KubernetesResourceList<CronTab>, Resource<CronTab>> cronTabs =
+    client.resources(CronTab.class);
+```
+
+**Create**
+
+```java
+CronTab cronTab = new CronTab();
+cronTab.setMetadata(new ObjectMetaBuilder().withName("my-crontab").build());
+CronTabSpec spec = new CronTabSpec();
+spec.setCronSpec("*/5 * * * *");
+spec.setImage("my-cron-image:latest");
+spec.setReplicas(1);
+cronTab.setSpec(spec);
+
+cronTabs.inNamespace("default").create(cronTab);
+```
+
+**Get and list**
+
+```java
+// Get a specific instance
+CronTab ct = cronTabs.inNamespace("default").withName("my-crontab").get();
+
+// List all instances in a namespace
+KubernetesResourceList<CronTab> ctList = cronTabs.inNamespace("default").list();
+ctList.getItems().forEach(c -> System.out.println(c.getMetadata().getName()));
+
+// List with label selector
+KubernetesResourceList<CronTab> ctList = cronTabs.inNamespace("default")
+    .withLabel("env", "prod").list();
+```
+
+**Update**
+
+```java
+CronTab existing = cronTabs.inNamespace("default").withName("my-crontab").get();
+existing.getSpec().setReplicas(3);
+cronTabs.inNamespace("default").resource(existing).update();
+```
+
+**Server-side apply**
+
+```java
+cronTabs.inNamespace("default").resource(cronTab).serverSideApply();
+```
+
+**Update status**
+
+```java
+CronTab ct = cronTabs.inNamespace("default").withName("my-crontab").get();
+CronTabStatus status = new CronTabStatus();
+status.setReplicas(3);
+ct.setStatus(status);
+
+// Replace the entire status
+cronTabs.inNamespace("default").resource(ct).updateStatus();
+
+// Patch only the status (only fields set in ct.status are sent)
+cronTabs.inNamespace("default").resource(ct).patchStatus();
+
+// Edit status with a function
+cronTabs.inNamespace("default").resource(ct).editStatus(
+    existing -> {
+        existing.getStatus().setReplicas(3);
+        return existing;
+    }
+);
+```
+
+**Delete**
+
+```java
+cronTabs.inNamespace("default").withName("my-crontab").delete();
+```
+
+**Watch**
+
+```java
+cronTabs.inNamespace("default").watch(new Watcher<>() {
+    @Override
+    public void eventReceived(Action action, CronTab resource) {
+        System.out.printf("%s: %s%n", action, resource.getMetadata().getName());
+    }
+
+    @Override
+    public void onClose(WatcherException cause) { }
+});
+```
+
+## Using SharedIndexInformer with custom resources
+
+Informers give you a locally-cached, event-driven view of resources without repeated polling:
+
+```java
+SharedInformerFactory factory = client.informers();
+
+SharedIndexInformer<CronTab> informer = factory.sharedIndexInformerFor(CronTab.class, 60_000L);
+informer.addEventHandler(new ResourceEventHandler<CronTab>() {
+    @Override
+    public void onAdd(CronTab ct) {
+        System.out.println("Added: " + ct.getMetadata().getName());
+    }
+
+    @Override
+    public void onUpdate(CronTab oldCt, CronTab newCt) {
+        System.out.println("Updated: " + newCt.getMetadata().getName());
+    }
+
+    @Override
+    public void onDelete(CronTab ct, boolean deletedFinalStateUnknown) {
+        System.out.println("Deleted: " + ct.getMetadata().getName());
+    }
+});
+
+factory.startAllRegisteredInformers();
+```
+
+Or use the namespaced `inform()` shortcut (informer starts immediately):
+
+```java
+SharedIndexInformer<CronTab> informer = client.resources(CronTab.class)
+    .inNamespace("default")
+    .inform(new ResourceEventHandler<CronTab>() {
+        @Override public void onAdd(CronTab ct) { /* ... */ }
+        @Override public void onUpdate(CronTab old, CronTab updated) { /* ... */ }
+        @Override public void onDelete(CronTab ct, boolean unknown) { /* ... */ }
+    }, 30_000L);
+```
+
+## Typeless API with GenericKubernetesResource
+
+When you don't have a Java class for a CRD, use `GenericKubernetesResource`. The client can often infer resource details automatically from the API server, but you can also provide a `ResourceDefinitionContext` explicitly.
+
+**Implicit usage (auto-inference)**
+
+```java
+// Load from YAML and let the client figure out the type
+GenericKubernetesResource resource = client
+    .genericKubernetesResources("stable.example.com/v1", "CronTab")
+    .inNamespace("default")
+    .withName("my-crontab")
+    .get();
+```
+
+**Explicit ResourceDefinitionContext**
+
+```java
+ResourceDefinitionContext context = new ResourceDefinitionContext.Builder()
+    .withGroup("stable.example.com")
+    .withVersion("v1")
+    .withPlural("crontabs")
+    .withNamespaced(true)
+    .build();
+
+// Get
+GenericKubernetesResource cr = client.genericKubernetesResources(context)
+    .inNamespace("default").withName("my-crontab").get();
+
+// Create from YAML file
+GenericKubernetesResource created = client.genericKubernetesResources(context)
+    .inNamespace("default").load(new FileInputStream("crontab.yaml")).create();
+
+// Create from a raw JSON string
+String json = "{\"apiVersion\":\"stable.example.com/v1\",\"kind\":\"CronTab\"," +
+    "\"metadata\":{\"name\":\"my-crontab\"}," +
+    "\"spec\":{\"cronSpec\":\"*/5 * * * *\",\"image\":\"my-cron-image\"}}";
+GenericKubernetesResource created = client.genericKubernetesResources(context)
+    .inNamespace("default").load(json).create();
+```
+
+**List and update**
+
+```java
+// List all instances
+GenericKubernetesResourceList list = client.genericKubernetesResources(context)
+    .inNamespace("default").list();
+
+// List with labels
+GenericKubernetesResourceList list = client.genericKubernetesResources(context)
+    .inNamespace("default").withLabels(Collections.singletonMap("env", "prod")).list();
+
+// Update — mutate the additionalProperties map
+GenericKubernetesResource existing = client.genericKubernetesResources(context)
+    .inNamespace("default").withName("my-crontab").get();
+
+@SuppressWarnings("unchecked")
+Map<String, Object> spec = (Map<String, Object>) existing.getAdditionalProperties().get("spec");
+spec.put("image", "my-cron-image:v2");
+existing.getAdditionalProperties().put("spec", spec);
+
+client.genericKubernetesResources(context).inNamespace("default").resource(existing).update();
+```
+
+**Delete and watch**
+
+```java
+// Delete
+client.genericKubernetesResources(context)
+    .inNamespace("default").withName("my-crontab").delete();
+
+// Watch
+client.genericKubernetesResources(context).inNamespace("default").watch(new Watcher<>() {
+    @Override
+    public void eventReceived(Action action, GenericKubernetesResource resource) {
+        System.out.println(action + ": " + resource.getMetadata().getName());
+    }
+
+    @Override
+    public void onClose(WatcherException e) { }
+});
+```
+
+## Typed vs. typeless: comparison
+
+The following example shows the same resource defined both ways—using the Spark operator as a real-world example.
+
+<Tabs>
+<Tab title="Typed API">
+
+```java
+// Class definition
+@Group("sparkoperator.k8s.io")
+@Version("v1beta2")
+@Kind("SparkApplication")
+@Plural("sparkapps")
+public class SparkApplication extends GenericKubernetesResource implements Namespaced {
+    // Optionally add typed spec/status fields here
+}
+
+// Usage
+client.resources(SparkApplication.class)
+    .inNamespace("spark")
+    .withName("my-spark-job")
+    .get();
+```
+
+</Tab>
+<Tab title="Typeless API">
+
+```java
+// Context definition
+ResourceDefinitionContext context = new ResourceDefinitionContext.Builder()
+    .withGroup("sparkoperator.k8s.io")
+    .withVersion("v1beta2")
+    .withKind("SparkApplication")
+    .withPlural("sparkapps")
+    .withNamespaced(true)
+    .build();
+
+// Usage
+client.genericKubernetesResources(context)
+    .inNamespace("spark")
+    .withName("my-spark-job")
+    .get();
+```
+
+</Tab>
+</Tabs>
+
+## Creating CRDs programmatically
+
+Use `client.apiextensions().v1().customResourceDefinitions()` to create and manage CRD objects.
+
+**Create a CRD from scratch**
+
+```java
+CustomResourceDefinition crd = new CustomResourceDefinitionBuilder()
+    .withApiVersion("apiextensions.k8s.io/v1")
+    .withNewMetadata().withName("crontabs.stable.example.com").endMetadata()
+    .withNewSpec()
+        .withGroup("stable.example.com")
+        .withNewNames()
+            .withKind("CronTab")
+            .withPlural("crontabs")
+            .withShortNames("ct")
+        .endNames()
+        .withScope("Namespaced")
+        .addNewVersion()
+            .withName("v1")
+            .withServed(true)
+            .withStorage(true)
+        .endVersion()
+    .endSpec()
+    .build();
+
+client.apiextensions().v1().customResourceDefinitions().resource(crd).create();
+```
+
+**Generate a CRD from a Java class**
+
+Fabric8 can generate a CRD definition automatically from your annotated Java class using `CustomResourceDefinitionContext.v1CRDFromCustomResourceType()`:
+
+```java
+CustomResourceDefinition crd = CustomResourceDefinitionContext.v1CRDFromCustomResourceType(CronTab.class)
+    .editSpec().editVersion(0)
+        .withNewSchema().withNewOpenAPIV3Schema()
+            .withType("object")
+            .addToRequired("spec")
+            .addToProperties("spec", new JSONSchemaPropsBuilder()
+                .withType("object")
+                .addToProperties("cronSpec", new JSONSchemaPropsBuilder().withType("string").build())
+                .addToProperties("image", new JSONSchemaPropsBuilder().withType("string").build())
+                .addToProperties("replicas", new JSONSchemaPropsBuilder().withType("integer").build())
+                .build())
+        .endOpenAPIV3Schema().endSchema()
+    .endVersion().endSpec().build();
+
+client.apiextensions().v1().customResourceDefinitions().resource(crd).serverSideApply();
+```
+
+**List and delete CRDs**
+
+```java
+// List all CRDs in the cluster
+CustomResourceDefinitionList crdList = client.apiextensions().v1()
+    .customResourceDefinitions().list();
+
+// Get a specific CRD
+CustomResourceDefinition crd = client.apiextensions().v1()
+    .customResourceDefinitions().withName("crontabs.stable.example.com").get();
+
+// Delete a CRD (also removes all instances)
+client.apiextensions().v1().customResourceDefinitions()
+    .withName("crontabs.stable.example.com").delete();
+```
+
+<Warning>
+Deleting a CRD removes all instances of that custom resource from the cluster. This is irreversible without a backup.
+</Warning>
+
+## Null values and serialization
+
+By default, null fields in your spec/status classes are omitted from the serialized JSON. If a field must be present even when null, annotate it with `@JsonInclude(value = Include.ALWAYS)`:
+
+```java
+import com.fasterxml.jackson.annotation.JsonInclude;
+
+public class CronTabSpec {
+    @JsonInclude(value = JsonInclude.Include.ALWAYS)
+    private String optionalField; // serialized even if null
+
+    private String normalField;   // omitted when null
+}
+```

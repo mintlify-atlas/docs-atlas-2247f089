@@ -1,0 +1,475 @@
+---
+title: "Tekton Extension"
+description: "Use the Fabric8 Tekton client to create and manage Tekton Pipelines, Tasks, Triggers, and related CI/CD resources with the Fabric8 fluent DSL."
+---
+
+[Tekton](https://tekton.dev) is a Kubernetes-native CI/CD framework that defines pipelines as composable, reusable Kubernetes custom resources. The `tekton-client` extension provides typed Java classes for all Tekton CRDs and a `TektonClient` interface that mirrors the core Fabric8 DSL.
+
+The extension supports three API versions of Tekton Pipelines:
+
+| Version | Resources |
+|---|---|
+| `tekton.dev/v1` | `Pipeline`, `PipelineRun`, `Task`, `TaskRun` |
+| `tekton.dev/v1beta1` | `Pipeline`, `PipelineRun`, `Task`, `TaskRun`, `CustomRun` |
+| `tekton.dev/v1alpha1` | Triggers: `TriggerTemplate`, `TriggerBinding`, `EventListener`, `ClusterTriggerBinding`, `ClusterInterceptor`, `Interceptor` |
+
+## Maven dependency
+
+```xml
+<dependency>
+  <groupId>io.fabric8</groupId>
+  <artifactId>tekton-client</artifactId>
+  <version>${fabric8.version}</version>
+</dependency>
+```
+
+<Note>
+  `tekton-model` is a transitive dependency of `tekton-client` and does not need to be declared separately.
+</Note>
+
+## Creating a TektonClient
+
+<Tabs>
+  <Tab title="Adapt from KubernetesClient">
+    ```java
+    KubernetesClient client = new KubernetesClientBuilder().build();
+    TektonClient tekton = client.adapt(TektonClient.class);
+    ```
+  </Tab>
+  <Tab title="Standalone client">
+    ```java
+    // Reads ~/.kube/config or KUBECONFIG automatically
+    try (TektonClient tekton = new DefaultTektonClient()) {
+        // work with Tekton resources
+    }
+    ```
+  </Tab>
+  <Tab title="Custom configuration">
+    ```java
+    try (TektonClient tekton = new KubernetesClientBuilder()
+            .build()
+            .adapt(TektonClient.class)) {
+        // work with Tekton resources
+    }
+    ```
+
+    To override the server URL, token, or namespace:
+
+    ```java
+    Config config = new ConfigBuilder()
+        .withMasterUrl("https://my-cluster.example.com")
+        .withOauthToken("my-token")
+        .withNamespace("ci")
+        .build();
+
+    TektonClient tekton = new KubernetesClientBuilder()
+        .withConfig(config)
+        .build()
+        .adapt(TektonClient.class);
+    ```
+  </Tab>
+</Tabs>
+
+## API group DSL
+
+All Tekton resources are accessed through version-specific DSL methods on `TektonClient`:
+
+```java
+tektonClient.v1()       // tekton.dev/v1
+tektonClient.v1beta1()  // tekton.dev/v1beta1
+tektonClient.v1alpha1() // tekton.dev/v1alpha1 (Triggers)
+```
+
+<Tip>
+  Prefer `tektonClient.v1()` for new code. The `v1` API group is the stable API and contains the same core resources (`Pipeline`, `PipelineRun`, `Task`, `TaskRun`) as `v1beta1`.
+</Tip>
+
+## Tasks
+
+A `Task` is a reusable unit of work — a sequence of `Steps`, each running in its own container image.
+
+<CodeGroup>
+  ```java Create a Task (v1)
+  import io.fabric8.tekton.client.DefaultTektonClient;
+  import io.fabric8.tekton.client.TektonClient;
+  import io.fabric8.tekton.v1.StepBuilder;
+  import io.fabric8.tekton.v1.Task;
+  import io.fabric8.tekton.v1.TaskBuilder;
+
+  try (TektonClient tekton = new DefaultTektonClient()) {
+      Task task = new TaskBuilder()
+          .withNewMetadata()
+              .withName("hello-world")
+          .endMetadata()
+          .withNewSpec()
+              .withSteps(new StepBuilder()
+                  .withName("hello")
+                  .withImage("alpine")
+                  .withCommand("#!/bin/sh\necho Hello world!")
+                  .build())
+          .endSpec()
+          .build();
+
+      task = tekton.v1().tasks().inNamespace("default").resource(task).create();
+      System.out.println("Created Task: " + task.getMetadata().getName());
+  }
+  ```
+
+  ```java List Tasks
+  TaskList tasks = tekton.v1().tasks().inNamespace("default").list();
+  tasks.getItems().forEach(t ->
+      System.out.println(t.getMetadata().getName()));
+  ```
+
+  ```java Delete a Task
+  tekton.v1().tasks()
+      .inNamespace("default")
+      .withName("hello-world")
+      .delete();
+  ```
+</CodeGroup>
+
+## TaskRuns
+
+A `TaskRun` instantiates and executes a single `Task`. Create one to trigger task execution.
+
+<CodeGroup>
+  ```java Create a TaskRun that references an existing Task
+  import io.fabric8.tekton.v1.TaskRun;
+  import io.fabric8.tekton.v1.TaskRunBuilder;
+
+  TaskRun taskRun = new TaskRunBuilder()
+      .withNewMetadata()
+          .withGenerateName("run-hello-world-")
+      .endMetadata()
+      .withNewSpec()
+          .withNewTaskRef()
+              .withName("hello-world")
+          .endTaskRef()
+      .endSpec()
+      .build();
+
+  taskRun = tekton.v1().taskRuns()
+      .inNamespace("default")
+      .resource(taskRun)
+      .create();
+  System.out.println("Created TaskRun: " + taskRun.getMetadata().getName());
+  ```
+
+  ```java List TaskRuns
+  TaskRunList taskRunList = tekton.v1().taskRuns()
+      .inNamespace("default")
+      .list();
+  System.out.println(taskRunList.getItems().size() + " TaskRuns found");
+  ```
+
+  ```java Cancel a TaskRun
+  import io.fabric8.knative.pkg.apis.Condition;
+
+  TaskRun taskRun = tekton.v1().taskRuns()
+      .inNamespace("default")
+      .withName("my-task-run")
+      .get();
+
+  Condition cancelCondition = new Condition();
+  cancelCondition.setType("Succeeded");
+  cancelCondition.setStatus("False");
+  cancelCondition.setReason("TaskRunCancelled");
+  cancelCondition.setMessage("The TaskRun was cancelled.");
+
+  taskRun.getStatus().setConditions(List.of(cancelCondition));
+  tekton.v1().taskRuns().inNamespace("default").updateStatus(taskRun);
+  ```
+</CodeGroup>
+
+## Pipelines
+
+A `Pipeline` composes multiple `Tasks` into an ordered graph with configurable parameters, workspaces, and result passing between tasks.
+
+<CodeGroup>
+  ```java List Pipelines
+  PipelineList pipelines = tekton.v1().pipelines()
+      .inNamespace("default")
+      .list();
+  pipelines.getItems().forEach(p ->
+      System.out.println(p.getMetadata().getName()));
+  ```
+
+  ```java Create a Pipeline
+  import io.fabric8.tekton.v1.Pipeline;
+  import io.fabric8.tekton.v1.PipelineBuilder;
+
+  Pipeline pipeline = new PipelineBuilder()
+      .withNewMetadata()
+          .withName("build-and-test")
+      .endMetadata()
+      .withNewSpec()
+          .addNewTask()
+              .withName("build")
+              .withNewTaskRef()
+                  .withName("build-task")
+              .endTaskRef()
+          .endTask()
+          .addNewTask()
+              .withName("test")
+              .withNewTaskRef()
+                  .withName("test-task")
+              .endTaskRef()
+              .addNewRunAfter("build")
+          .endTask()
+      .endSpec()
+      .build();
+
+  tekton.v1().pipelines().inNamespace("ci").resource(pipeline).create();
+  ```
+</CodeGroup>
+
+## PipelineRuns
+
+A `PipelineRun` triggers execution of a `Pipeline`, binding parameters and workspaces to the concrete run.
+
+<CodeGroup>
+  ```java Create a PipelineRun
+  import io.fabric8.tekton.v1.PipelineRun;
+  import io.fabric8.tekton.v1.PipelineRunBuilder;
+
+  PipelineRun pipelineRun = new PipelineRunBuilder()
+      .withNewMetadata()
+          .withName("demo-run-1")
+      .endMetadata()
+      .withNewSpec()
+          .withNewPipelineRef()
+              .withName("demo-pipeline")
+          .endPipelineRef()
+          .addNewParam()
+              .withName("greeting")
+              .withNewValue("Hello World!")
+          .endParam()
+      .endSpec()
+      .build();
+
+  tekton.v1().pipelineRuns()
+      .inNamespace("default")
+      .resource(pipelineRun)
+      .create();
+  ```
+
+  ```java List PipelineRuns
+  PipelineRunList list = tekton.v1()
+      .pipelineRuns()
+      .inNamespace("default")
+      .list();
+  ```
+
+  ```java Delete a PipelineRun
+  tekton.v1().pipelineRuns()
+      .inNamespace("default")
+      .withName("demo-run-1")
+      .delete();
+  ```
+</CodeGroup>
+
+## Triggers (v1alpha1 / v1beta1)
+
+Tekton Triggers allow pipelines to be started in response to external events (webhooks, message queues, etc.). The trigger system is available through the `v1alpha1()` and `v1beta1()` DSL groups.
+
+### Core trigger resources
+
+| Resource | DSL method | Description |
+|---|---|---|
+| `TriggerTemplate` | `tekton.v1alpha1().triggerTemplates()` | Template for resources created when an event fires |
+| `TriggerBinding` | `tekton.v1alpha1().triggerBindings()` | Extracts fields from an event payload |
+| `EventListener` | `tekton.v1alpha1().eventListeners()` | HTTP server that receives events |
+| `ClusterTriggerBinding` | `tekton.v1alpha1().clusterTriggerBindings()` | Cluster-scoped binding (no namespace) |
+| `ClusterInterceptor` | `tekton.v1alpha1().clusterInterceptors()` | Cluster-scoped event interceptor |
+| `Trigger` | `tekton.v1alpha1().triggers()` | Associates a binding with a template |
+
+```java
+// List TriggerTemplates
+TriggerTemplateList templates = tekton.v1alpha1()
+    .triggerTemplates()
+    .inNamespace("ci")
+    .list();
+
+// List EventListeners
+EventListenerList listeners = tekton.v1alpha1()
+    .eventListeners()
+    .inNamespace("ci")
+    .list();
+
+// List ClusterTriggerBindings (cluster-scoped, no namespace)
+ClusterTriggerBindingList ctbs = tekton.v1alpha1()
+    .clusterTriggerBindings()
+    .list();
+```
+
+The same resources are available under `v1beta1()`:
+
+```java
+TriggerTemplateList templates = tekton.v1beta1().triggerTemplates().inNamespace("ci").list();
+EventListenerList listeners   = tekton.v1beta1().eventListeners().inNamespace("ci").list();
+```
+
+## Practical example: create a Task and run it
+
+The following self-contained example creates a `Task` that prints a greeting, then creates a `TaskRun` to execute it:
+
+```java
+import io.fabric8.tekton.client.DefaultTektonClient;
+import io.fabric8.tekton.client.TektonClient;
+import io.fabric8.tekton.v1.*;
+import io.fabric8.kubernetes.client.utils.Utils;
+
+public class HelloWorldTaskRun {
+
+    public static void main(String[] args) {
+        try (TektonClient tekton = new DefaultTektonClient()) {
+            String namespace = "default";
+
+            // 1. Define and create a Task
+            Task task = new TaskBuilder()
+                .withNewMetadata()
+                    .withName("hello-world-" + Utils.generateId())
+                .endMetadata()
+                .withNewSpec()
+                    .withSteps(new StepBuilder()
+                        .withName("hello")
+                        .withImage("alpine")
+                        .withCommand("#!/bin/sh\necho Hello from Tekton!")
+                        .build())
+                .endSpec()
+                .build();
+
+            task = tekton.v1().tasks().inNamespace(namespace).resource(task).create();
+            System.out.println("Task created: " + task.getMetadata().getName());
+
+            // 2. Define and create a TaskRun that references the Task
+            TaskRun taskRun = new TaskRunBuilder()
+                .withNewMetadata()
+                    .withGenerateName("run-hello-")
+                .endMetadata()
+                .withNewSpec()
+                    .withNewTaskRef()
+                        .withName(task.getMetadata().getName())
+                    .endTaskRef()
+                .endSpec()
+                .build();
+
+            taskRun = tekton.v1().taskRuns().inNamespace(namespace).resource(taskRun).create();
+            System.out.println("TaskRun created: " + taskRun.getMetadata().getName());
+
+            // 3. List all TaskRuns in the namespace
+            TaskRunList allRuns = tekton.v1().taskRuns().inNamespace(namespace).list();
+            System.out.println("Total TaskRuns: " + allRuns.getItems().size());
+        }
+    }
+}
+```
+
+## Practical example: create and run a Pipeline
+
+```java
+import io.fabric8.tekton.client.DefaultTektonClient;
+import io.fabric8.tekton.client.TektonClient;
+import io.fabric8.tekton.v1.*;
+
+public class PipelineRunExample {
+
+    public static void main(String[] args) {
+        try (TektonClient tekton = new DefaultTektonClient()) {
+            String namespace = "ci";
+
+            // 1. Create a reusable echo Task
+            Task echoTask = new TaskBuilder()
+                .withNewMetadata()
+                    .withName("echo")
+                    .withNamespace(namespace)
+                .endMetadata()
+                .withNewSpec()
+                    .addNewParam()
+                        .withName("message")
+                        .withNewDefault("(no message)")
+                    .endParam()
+                    .withSteps(new StepBuilder()
+                        .withName("echo")
+                        .withImage("alpine")
+                        .withScript("echo $(params.message)")
+                        .build())
+                .endSpec()
+                .build();
+
+            tekton.v1().tasks().inNamespace(namespace).resource(echoTask).create();
+
+            // 2. Create a Pipeline that calls the Task twice with different messages
+            Pipeline pipeline = new PipelineBuilder()
+                .withNewMetadata()
+                    .withName("greet-pipeline")
+                    .withNamespace(namespace)
+                .endMetadata()
+                .withNewSpec()
+                    .addNewParam()
+                        .withName("greeting")
+                        .withNewDefault("Hello")
+                    .endParam()
+                    .addNewTask()
+                        .withName("say-hello")
+                        .withNewTaskRef().withName("echo").endTaskRef()
+                        .addNewParam()
+                            .withName("message")
+                            .withNewValue("$(params.greeting) from pipeline step 1")
+                        .endParam()
+                    .endTask()
+                    .addNewTask()
+                        .withName("say-goodbye")
+                        .withNewTaskRef().withName("echo").endTaskRef()
+                        .addNewRunAfter("say-hello")
+                        .addNewParam()
+                            .withName("message")
+                            .withNewValue("Goodbye from pipeline step 2")
+                        .endParam()
+                    .endTask()
+                .endSpec()
+                .build();
+
+            tekton.v1().pipelines().inNamespace(namespace).resource(pipeline).create();
+
+            // 3. Create a PipelineRun to execute the Pipeline
+            PipelineRun run = new PipelineRunBuilder()
+                .withNewMetadata()
+                    .withGenerateName("greet-run-")
+                    .withNamespace(namespace)
+                .endMetadata()
+                .withNewSpec()
+                    .withNewPipelineRef()
+                        .withName("greet-pipeline")
+                    .endPipelineRef()
+                    .addNewParam()
+                        .withName("greeting")
+                        .withNewValue("Hello World!")
+                    .endParam()
+                .endSpec()
+                .build();
+
+            run = tekton.v1().pipelineRuns().inNamespace(namespace).resource(run).create();
+            System.out.println("PipelineRun started: " + run.getMetadata().getName());
+        }
+    }
+}
+```
+
+## Resolution requests (v1alpha1 / v1beta1)
+
+Tekton's pipeline resolver system exposes `ResolutionRequest` objects that track in-flight remote resource resolutions (e.g., fetching a Pipeline from a Git repository). These are available on both `v1alpha1()` and `v1beta1()`:
+
+```java
+// v1alpha1
+tekton.v1alpha1().resolutionRequests().inNamespace("ci").list();
+
+// v1beta1
+tekton.v1beta1().resolutionRequests().inNamespace("ci").list();
+```
+
+## Related pages
+
+- [Extensions Overview](/guides/extensions-overview) — all available Fabric8 extensions
+- [Knative Extension](/guides/knative) — serverless workloads and eventing

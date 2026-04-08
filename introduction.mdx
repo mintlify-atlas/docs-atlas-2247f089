@@ -1,0 +1,86 @@
+---
+title: "Fabric8 Kubernetes Client"
+description: "A Java client library that provides full access to the Kubernetes and OpenShift REST APIs via a fluent DSL."
+---
+
+The Fabric8 Kubernetes Client is the most widely used Java client for Kubernetes and OpenShift. It gives you a type-safe, fluent API for interacting with every Kubernetes resource — from Pods and Deployments to Custom Resources — from any JVM application.
+
+<CardGroup cols={2}>
+  <Card title="Quickstart" icon="rocket" href="/quickstart">
+    Create your first client and make an API call in under 5 minutes
+  </Card>
+  <Card title="Installation" icon="download" href="/installation">
+    Add the client to your Maven or Gradle project
+  </Card>
+  <Card title="DSL Overview" icon="wand-magic-sparkles" href="/concepts/dsl-overview">
+    Learn the fluent API patterns used throughout the client
+  </Card>
+  <Card title="Custom Resources" icon="puzzle-piece" href="/resources/custom-resources">
+    Work with your own CRDs using typed or typeless APIs
+  </Card>
+</CardGroup>
+
+## Why Fabric8?
+
+The Fabric8 Kubernetes Client is battle-tested across thousands of production deployments and used by major frameworks including Apache Camel, Apache Flink, Apache Spark, Strimzi, and Spring Cloud Kubernetes.
+
+<CardGroup cols={3}>
+  <Card title="Fluent DSL" icon="code">
+    Chainable, type-safe API that mirrors the Kubernetes resource model
+  </Card>
+  <Card title="Full Coverage" icon="shield-check">
+    Every Kubernetes and OpenShift resource, including CRDs and extensions
+  </Card>
+  <Card title="Testing Built-in" icon="flask">
+    Mock server and JUnit 5 integration for easy unit and integration testing
+  </Card>
+  <Card title="Pluggable HTTP" icon="plug">
+    Choose Vert.x, OkHttp, Jetty, or the JDK HTTP client
+  </Card>
+  <Card title="OpenShift Ready" icon="layer-group">
+    First-class support for OpenShift-specific resources and APIs
+  </Card>
+  <Card title="Extensions" icon="cubes">
+    Knative, Tekton, Istio, Volcano, Cert Manager and more
+  </Card>
+</CardGroup>
+
+## Get started
+
+<Steps>
+  <Step title="Add the dependency">
+    Add `io.fabric8:kubernetes-client` to your Maven or Gradle build. See the [Installation guide](/installation) for details.
+  </Step>
+  <Step title="Create a client">
+    ```java
+    KubernetesClient client = new KubernetesClientBuilder().build();
+    ```
+    The client auto-configures from your kubeconfig, service account token, or environment variables.
+  </Step>
+  <Step title="Interact with Kubernetes">
+    ```java
+    // List all pods in the default namespace
+    PodList pods = client.pods().inNamespace("default").list();
+    pods.getItems().forEach(pod ->
+        System.out.println(pod.getMetadata().getName())
+    );
+    ```
+  </Step>
+  <Step title="Explore the DSL">
+    The same fluent pattern works for every resource type. Head to the [DSL Overview](/concepts/dsl-overview) or [Working with Workloads](/resources/workloads) to see all available operations.
+  </Step>
+</Steps>
+
+## Modules
+
+| Artifact | Description |
+|----------|-------------|
+| `io.fabric8:kubernetes-client` | Main client with Vert.x HTTP (default) |
+| `io.fabric8:openshift-client` | Kubernetes + OpenShift extensions |
+| `io.fabric8:kubernetes-client-api` | API interfaces for compile-time dependency |
+| `io.fabric8:kubernetes-httpclient-okhttp` | OkHttp HTTP client implementation |
+| `io.fabric8:kubernetes-httpclient-jetty` | Jetty HTTP client implementation |
+| `io.fabric8:kubernetes-httpclient-jdk` | JDK 11+ HTTP client implementation |
+| `io.fabric8:kubernetes-server-mock` | Mock server for testing |
+| `io.fabric8:crd-generator-maven-plugin` | Generate CRD YAML from Java classes |
+| `io.fabric8:java-generator-maven-plugin` | Generate Java classes from CRD YAML |

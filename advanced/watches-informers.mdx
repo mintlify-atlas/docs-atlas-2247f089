@@ -1,0 +1,438 @@
+---
+title: "Watches & Informers"
+description: "React to Kubernetes resource changes in real time using the Watcher interface and SharedInformer framework."
+---
+
+Fabric8 provides two complementary mechanisms for reacting to changes in Kubernetes resources: **Watches** for low-level event streaming and **SharedInformers** for a higher-level, cache-backed approach suited to controllers and operators.
+
+## The Watcher Interface
+
+`Watcher<T>` is the core interface for receiving raw change events from the Kubernetes API server's watch stream.
+
+```java
+public interface Watcher<T> {
+    void eventReceived(Action action, T resource);
+    void onClose(WatcherException cause);
+
+    enum Action {
+        ADDED,
+        MODIFIED,
+        DELETED,
+        ERROR,
+        BOOKMARK
+    }
+}
+```
+
+| Action | Description |
+|--------|-------------|
+| `ADDED` | A new resource was created. |
+| `MODIFIED` | An existing resource was updated. |
+| `DELETED` | A resource was removed. |
+| `ERROR` | The server sent an error event (e.g., HTTP 410 Gone). |
+| `BOOKMARK` | A periodic heartbeat carrying the latest `resourceVersion`; no data change. |
+
+### Watching a Specific Resource
+
+Use `withName().watch()` to watch a single named resource:
+
+```java
+Watch podWatch = client.pods()
+    .inNamespace("default")
+    .withName("my-pod")
+    .watch(new Watcher<Pod>() {
+        @Override
+        public void eventReceived(Action action, Pod pod) {
+            System.out.println(action + ": " + pod.getMetadata().getName());
+        }
+
+        @Override
+        public void onClose(WatcherException cause) {
+            if (cause != null) {
+                System.err.println("Watch closed with error: " + cause.getMessage());
+            }
+        }
+    });
+```
+
+<Note>
+`watch()` returns a `Watch` instance. Call `watch.close()` when you are done to release the underlying connection.
+</Note>
+
+### Watching All Resources in a Namespace
+
+Omit `withName()` to receive events for every resource of that type in the namespace:
+
+```java
+Watch watch = client.pods().inNamespace("default").watch(new Watcher<Pod>() {
+    @Override
+    public void eventReceived(Action action, Pod pod) {
+        switch (action) {
+            case ADDED:
+                System.out.println("Pod added: " + pod.getMetadata().getName());
+                break;
+            case MODIFIED:
+                System.out.println("Pod modified: " + pod.getMetadata().getName());
+                break;
+            case DELETED:
+                System.out.println("Pod deleted: " + pod.getMetadata().getName());
+                break;
+            default:
+                System.out.println("Unrecognized action: " + action);
+        }
+    }
+
+    @Override
+    public void onClose(WatcherException cause) {
+        System.out.println("Watch closed");
+    }
+});
+```
+
+### Watching with ListOptions
+
+Pass `ListOptions` to control timeout or filter by field selectors:
+
+```java
+Watch watch = client.pods().watch(
+    new ListOptionsBuilder().withTimeoutSeconds(30L).build(),
+    new Watcher<Pod>() {
+        @Override
+        public void eventReceived(Action action, Pod resource) { }
+
+        @Override
+        public void onClose(WatcherException cause) { }
+    }
+);
+```
+
+### Watching Events Across All Namespaces
+
+Use `inAnyNamespace()` to receive cluster-wide events:
+
+```java
+client.events().inAnyNamespace().watch(new Watcher<Event>() {
+    @Override
+    public void eventReceived(Action action, Event event) {
+        System.out.println("event " + action.name() + " " + event.toString());
+    }
+
+    @Override
+    public void onClose(WatcherException cause) {
+        System.out.println("Watcher closed due to: " + cause);
+    }
+});
+```
+
+## Streaming Pod Logs with watchLog
+
+`watchLog` opens a live log stream from a pod, useful for tailing output in real time:
+
+```java
+// Stream the last 10 lines of logs and keep following
+LogWatch logWatch = client.pods()
+    .inNamespace("default")
+    .withName("my-pod")
+    .tailingLines(10)
+    .watchLog(System.out);
+
+// The stream runs in the background; close it when done
+logWatch.close();
+```
+
+You can also stream logs from a specific container:
+
+```java
+LogWatch logWatch = client.pods()
+    .inNamespace("default")
+    .withName("my-pod")
+    .inContainer("sidecar")
+    .watchLog(System.out);
+```
+
+## Handling WatcherException and Reconnects
+
+`onClose(WatcherException cause)` is called when the watch terminates abnormally. `cause` can be `null` for a graceful close.
+
+```java
+Watch watch = client.deployments().inNamespace("default").watch(new Watcher<Deployment>() {
+    @Override
+    public void eventReceived(Action action, Deployment deployment) {
+        // handle event
+    }
+
+    @Override
+    public void onClose(WatcherException cause) {
+        if (cause == null) {
+            System.out.println("Watch closed gracefully");
+            return;
+        }
+        if (cause.isHttpGone()) {
+            // HTTP 410 Gone: the resourceVersion is too old, must re-list
+            System.err.println("Watch expired (HTTP 410), re-establishing...");
+        } else {
+            System.err.println("Watch error: " + cause.getMessage());
+            KubernetesClientException kce = cause.asClientException();
+            System.err.println("HTTP status: " + kce.getCode());
+        }
+    }
+});
+```
+
+<Warning>
+The client automatically reconnects watches on transient failures. You can tune the reconnect behavior via system properties:
+
+| System Property | Default |
+|-----------------|---------|
+| `kubernetes.watch.reconnectInterval` | `1000` ms |
+| `kubernetes.watch.reconnectLimit` | `-1` (infinite) |
+</Warning>
+
+To implement your own reconnect logic, override `reconnecting()` on `Watcher` to return `true`, which tells the client to ignore the configured reconnect limit:
+
+```java
+Watch watch = client.pods().inNamespace("default").watch(new Watcher<Pod>() {
+    @Override
+    public boolean reconnecting() {
+        return true; // this watcher manages its own reconnection
+    }
+
+    @Override
+    public void eventReceived(Action action, Pod pod) { }
+
+    @Override
+    public void onClose(WatcherException cause) { }
+});
+```
+
+---
+
+## SharedInformers
+
+SharedInformers provide a **list-watch** mechanism backed by a local cache. They are the recommended approach for controllers and operators because they:
+
+- Reduce API server load by sharing a single watch connection per resource type.
+- Maintain an up-to-date in-memory store that can be queried without network calls.
+- Deliver events through `ResourceEventHandler` callbacks in a guaranteed-sequential manner per handler.
+
+### Creating a SharedInformerFactory
+
+```java
+SharedInformerFactory factory = client.informers();
+```
+
+### Creating a Cluster-Wide Informer
+
+Pass the resource class and the resync period in milliseconds. The resync period triggers synthetic `onUpdate` events at that interval so handlers can re-process all known objects even if no real change occurred.
+
+```java
+SharedIndexInformer<Pod> podInformer =
+    factory.sharedIndexInformerFor(Pod.class, 30 * 1000L);
+
+podInformer.addEventHandler(new ResourceEventHandler<Pod>() {
+    @Override
+    public void onAdd(Pod pod) {
+        System.out.println("Pod added: " + pod.getMetadata().getName());
+    }
+
+    @Override
+    public void onUpdate(Pod oldPod, Pod newPod) {
+        System.out.println("Pod updated: " + oldPod.getMetadata().getName());
+    }
+
+    @Override
+    public void onDelete(Pod pod, boolean deletedFinalStateUnknown) {
+        System.out.println("Pod deleted: " + pod.getMetadata().getName());
+        if (deletedFinalStateUnknown) {
+            System.out.println("Final state was not observed before deletion");
+        }
+    }
+});
+```
+
+### Creating a Namespace-Scoped Informer
+
+Use the fluent DSL's `inform()` method to create an informer already scoped to a namespace. The informer is started immediately:
+
+```java
+SharedIndexInformer<Pod> podInformer = client.pods()
+    .inNamespace("default")
+    .inform(new ResourceEventHandler<Pod>() {
+        @Override
+        public void onAdd(Pod pod) {
+            System.out.println("Pod added: " + pod.getMetadata().getName());
+        }
+
+        @Override
+        public void onUpdate(Pod oldPod, Pod newPod) {
+            System.out.println("Pod updated: " + oldPod.getMetadata().getName());
+        }
+
+        @Override
+        public void onDelete(Pod pod, boolean deletedFinalStateUnknown) {
+            System.out.println("Pod deleted: " + pod.getMetadata().getName());
+        }
+    }, 30 * 1000L);
+```
+
+### Informer for Custom Resources
+
+```java
+SharedIndexInformer<Dummy> dummyInformer =
+    factory.sharedIndexInformerFor(Dummy.class, 60 * 1000L);
+
+dummyInformer.addEventHandler(new ResourceEventHandler<Dummy>() {
+    @Override
+    public void onAdd(Dummy dummy) {
+        System.out.printf("%s dummy added%n", dummy.getMetadata().getName());
+    }
+
+    @Override
+    public void onUpdate(Dummy oldDummy, Dummy newDummy) {
+        System.out.printf("%s dummy updated%n", oldDummy.getMetadata().getName());
+    }
+
+    @Override
+    public void onDelete(Dummy dummy, boolean deletedFinalStateUnknown) {
+        System.out.printf("%s dummy deleted%n", dummy.getMetadata().getName());
+    }
+});
+```
+
+For a namespaced custom resource, scope it directly via the resource DSL:
+
+```java
+SharedIndexInformer<Dummy> dummyInformer = client.resources(Dummy.class)
+    .inNamespace("default")
+    .inform(new ResourceEventHandler<Dummy>() {
+        @Override
+        public void onAdd(Dummy dummy) { }
+
+        @Override
+        public void onUpdate(Dummy oldDummy, Dummy newDummy) { }
+
+        @Override
+        public void onDelete(Dummy dummy, boolean deletedFinalStateUnknown) { }
+    }, 60 * 1000L);
+```
+
+### Starting and Stopping Informers
+
+When using `sharedIndexInformerFor()`, you must start informers explicitly. When using `inform()`, the informer is already running.
+
+```java
+// Start all registered informers at once
+factory.startAllRegisteredInformers();
+
+// Or start a single informer
+podInformer.run();
+
+// Non-blocking start — the stage completes when the first successful watch is established
+podInformer.start().thenRun(() -> System.out.println("Informer is watching"));
+
+// Wait for the initial list+sync to complete before proceeding
+podInformer.start().toCompletableFuture().get(30, TimeUnit.SECONDS);
+
+// Stop all registered informers
+factory.stopAllRegisteredInformers();
+
+// Or stop a single informer (also closeable)
+podInformer.stop();
+```
+
+### Querying the Informer Cache
+
+The informer maintains a local `Store` that holds the last-known state of all watched objects. Querying it avoids network round-trips:
+
+```java
+// Get all pods currently in the cache
+Store<Pod> store = podInformer.getStore();
+List<Pod> pods = store.list();
+
+// Get a specific pod by namespace/name key
+Pod pod = store.getByKey("default/my-pod");
+
+// Check if the cache has been synced at least once
+if (podInformer.hasSynced()) {
+    System.out.println("Cache is synced, safe to read");
+}
+
+// Use the indexer for label/namespace lookups
+Indexer<Pod> indexer = podInformer.getIndexer();
+List<Pod> podsInNamespace = indexer.byIndex(Cache.NAMESPACE_INDEX, "default");
+```
+
+<Note>
+Do not modify objects retrieved from the cache. If you need to modify a resource (for example, to update its status), always fetch a fresh copy from the API server or construct a new object with the desired state.
+</Note>
+
+### Handling Informer Errors
+
+Use `exceptionHandler()` to control whether an informer restarts after an error. By default, the informer makes only a single start attempt.
+
+```java
+podInformer.exceptionHandler((isStarted, throwable) -> {
+    if (throwable instanceof WatcherException) {
+        // restart on watch errors indefinitely
+        return true;
+    }
+    return isStarted; // stop if we never started successfully
+});
+```
+
+Subscribe to the `stopped()` stage to react when an informer terminates:
+
+```java
+podInformer.stopped()
+    .whenComplete((ignored, throwable) -> {
+        if (throwable != null) {
+            System.err.println("Informer stopped with error: " + throwable.getMessage());
+        } else {
+            System.out.println("Informer stopped normally");
+        }
+    });
+```
+
+---
+
+## Threading Considerations
+
+<Warning>
+Callbacks in both `Watcher` and `ResourceEventHandler` **must not block or execute long-running operations**. They are dispatched on a shared thread pool; holding those threads causes event queues to back up, which can eventually cause memory issues.
+</Warning>
+
+Key threading facts from the Fabric8 internals:
+
+- Callbacks are **not** invoked directly by the HTTP client thread, so a modest amount of synchronous work is tolerable.
+- Events to a **single handler** are delivered **sequentially** — you do not need to synchronize within a single handler.
+- Events across **different handlers** may run concurrently.
+- For long-running reactions (database writes, external HTTP calls, etc.), hand off to your own `ExecutorService`:
+
+```java
+ExecutorService workerPool = Executors.newFixedThreadPool(4);
+
+podInformer.addEventHandler(new ResourceEventHandler<Pod>() {
+    @Override
+    public void onAdd(Pod pod) {
+        workerPool.submit(() -> processAddedPod(pod));
+    }
+
+    @Override
+    public void onUpdate(Pod oldPod, Pod newPod) {
+        workerPool.submit(() -> processUpdatedPod(oldPod, newPod));
+    }
+
+    @Override
+    public void onDelete(Pod pod, boolean deletedFinalStateUnknown) {
+        workerPool.submit(() -> processDeletedPod(pod));
+    }
+});
+```
+
+To control the executor used by the Fabric8 client itself, configure it at build time:
+
+```java
+KubernetesClient client = new KubernetesClientBuilder()
+    .withExecutor(Executors.newCachedThreadPool())
+    .build();
+```

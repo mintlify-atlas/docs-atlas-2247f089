@@ -1,0 +1,466 @@
+---
+title: "FAQ"
+description: "Answers to common questions about configuring, using, and troubleshooting the Fabric8 Kubernetes Client."
+---
+
+<AccordionGroup>
+
+  <Accordion title="What artifact(s) should my project depend on?">
+    Fabric8 Kubernetes Client v6 introduced an API/implementation split that gives you more flexibility:
+
+    **Option 1 — compile on `kubernetes-client` directly (simplest)**
+
+    Add `compile` scope dependencies on `kubernetes-client` or `openshift-client`. This is identical to the approach used in v5 and earlier.
+
+    ```xml
+    <dependency>
+      <groupId>io.fabric8</groupId>
+      <artifactId>kubernetes-client</artifactId>
+      <version>${fabric8.version}</version>
+    </dependency>
+    ```
+
+    **Option 2 — compile against the API jar, runtime on the impl (cleaner classpath)**
+
+    Add a `compile` dependency on `kubernetes-client-api` (or `openshift-client-api`) and a `runtime` dependency on `kubernetes-client` (or `openshift-client`). This keeps implementation internals off your compile classpath.
+
+    ```xml
+    <dependency>
+      <groupId>io.fabric8</groupId>
+      <artifactId>kubernetes-client-api</artifactId>
+      <version>${fabric8.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>io.fabric8</groupId>
+      <artifactId>kubernetes-client</artifactId>
+      <version>${fabric8.version}</version>
+      <scope>runtime</scope>
+    </dependency>
+    ```
+
+    In both cases you can also choose your HTTP client implementation. By default, `kubernetes-client` includes Vert.x (`kubernetes-httpclient-vertx`). Alternative implementations available are `kubernetes-httpclient-okhttp`, `kubernetes-httpclient-jetty`, and `kubernetes-httpclient-jdk`.
+  </Accordion>
+
+  <Accordion title="How do I switch HTTP client implementations?">
+    The Fabric8 client discovers its HTTP client via the Java `ServiceLoader` mechanism. Only one implementation should be present on the classpath at runtime.
+
+    **Switching from Vert.x (default) to OkHttp:**
+
+    ```xml
+    <dependency>
+      <groupId>io.fabric8</groupId>
+      <artifactId>kubernetes-client</artifactId>
+      <version>${fabric8.version}</version>
+      <exclusions>
+        <exclusion>
+          <groupId>io.fabric8</groupId>
+          <artifactId>kubernetes-httpclient-vertx</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
+    <dependency>
+      <groupId>io.fabric8</groupId>
+      <artifactId>kubernetes-httpclient-okhttp</artifactId>
+      <version>${fabric8.version}</version>
+    </dependency>
+    ```
+
+    **Switching to the JDK HTTP client:**
+
+    ```xml
+    <dependency>
+      <groupId>io.fabric8</groupId>
+      <artifactId>kubernetes-client</artifactId>
+      <version>${fabric8.version}</version>
+      <exclusions>
+        <exclusion>
+          <groupId>io.fabric8</groupId>
+          <artifactId>kubernetes-httpclient-vertx</artifactId>
+        </exclusion>
+      </exclusions>
+    </dependency>
+    <dependency>
+      <groupId>io.fabric8</groupId>
+      <artifactId>kubernetes-httpclient-jdk</artifactId>
+      <version>${fabric8.version}</version>
+    </dependency>
+    ```
+
+    <Note>
+      If you see `"No HttpClient implementation found"` at runtime, you have excluded an implementation without including a replacement. Add one of the `kubernetes-httpclient-*` dependencies.
+    </Note>
+  </Accordion>
+
+  <Accordion title="I'm getting weird class loading issues — what gives?">
+    This almost always means your project has a transitive dependency on a different version of the Fabric8 Kubernetes Client. For example, `spring-cloud-dependencies` already depends on the client and may pull in an older version.
+
+    The fix is to import the Fabric8 BOM in your dependency management section. This forces all transitive Fabric8 dependencies to align with your chosen version:
+
+    ```xml
+    <dependencyManagement>
+      <dependencies>
+        <dependency>
+          <groupId>io.fabric8</groupId>
+          <artifactId>kubernetes-client-bom</artifactId>
+          <version>${fabric8.version}</version>
+          <scope>import</scope>
+          <type>pom</type>
+        </dependency>
+      </dependencies>
+    </dependencyManagement>
+    ```
+
+    <Warning>
+      Substituting a different **major** version of the client may not be fully compatible with the usage inside a third-party library. Check for an updated version of that library first.
+    </Warning>
+  </Accordion>
+
+  <Accordion title="How does the client authenticate with the cluster?">
+    By default the client auto-configures itself by checking the following sources in order:
+
+    1. `~/.kube/config` (or the path in the `KUBECONFIG` environment variable, which can contain multiple colon-separated paths)
+    2. A ServiceAccount mounted inside the Pod at `/var/run/secrets/kubernetes.io/serviceaccount/`
+    3. System properties
+    4. Environment variables
+
+    **Running outside a cluster:** the client reads your kubeconfig file and uses whichever context is active.
+
+    **Running inside a Pod:** Kubernetes automatically mounts the default ServiceAccount token into the Pod. The client picks this up and uses it transparently.
+
+    **Disabling auto-configuration:** if you want to supply all connection details programmatically, disable auto-configuration with any of these methods:
+
+    - Set system property `kubernetes.disable.autoConfig=true`
+    - Set environment variable `KUBERNETES_DISABLE_AUTOCONFIG=true`
+    - Pass `Config.empty()` to the builder:
+
+    ```java
+    KubernetesClient client = new KubernetesClientBuilder()
+        .withConfig(Config.empty())
+        .withMasterUrl("https://my-cluster:6443")
+        .withOauthToken("my-token")
+        .build();
+    ```
+  </Accordion>
+
+  <Accordion title="How do I use the client with an in-cluster ServiceAccount vs. a local kubeconfig?">
+    The client handles both cases automatically through its auto-configuration. When running inside a Pod, the ServiceAccount credentials mounted at `/var/run/secrets/kubernetes.io/serviceaccount/` are used. When running locally, the kubeconfig file is used.
+
+    If you want to explicitly target a specific context from a kubeconfig file:
+
+    ```java
+    Config config = new ConfigBuilder()
+        .withContext("my-context")
+        .build();
+    KubernetesClient client = new KubernetesClientBuilder()
+        .withConfig(config)
+        .build();
+    ```
+
+    To target a specific cluster URL and token without a kubeconfig:
+
+    ```java
+    Config config = new ConfigBuilder()
+        .withMasterUrl("https://my-cluster:6443")
+        .withOauthToken("Bearer my-token")
+        .withTrustCerts(false)
+        .build();
+    KubernetesClient client = new KubernetesClientBuilder()
+        .withConfig(config)
+        .build();
+    ```
+  </Accordion>
+
+  <Accordion title="How do I work with multiple clusters or contexts?">
+    Create a separate `KubernetesClient` instance for each cluster. Each instance maintains its own connection pool and configuration:
+
+    ```java
+    Config clusterA = new ConfigBuilder()
+        .withMasterUrl("https://cluster-a:6443")
+        .withOauthToken(tokenA)
+        .build();
+
+    Config clusterB = new ConfigBuilder()
+        .withMasterUrl("https://cluster-b:6443")
+        .withOauthToken(tokenB)
+        .build();
+
+    try (KubernetesClient clientA = new KubernetesClientBuilder().withConfig(clusterA).build();
+         KubernetesClient clientB = new KubernetesClientBuilder().withConfig(clusterB).build()) {
+        // use clientA and clientB independently
+    }
+    ```
+
+    To switch between named contexts from a kubeconfig file:
+
+    ```java
+    Config config = new ConfigBuilder()
+        .withContext("staging-context")
+        .build();
+    ```
+
+    Since v7, `KUBECONFIG` can be set to multiple colon-separated paths (`file1:file2`), and the client merges them the same way `kubectl` does.
+  </Accordion>
+
+  <Accordion title="How do I configure connection and request timeouts?">
+    Timeouts are configured on the `Config` object:
+
+    ```java
+    Config config = new ConfigBuilder()
+        .withConnectionTimeout(5_000)    // ms to establish a TCP connection
+        .withRequestTimeout(30_000)      // ms to wait for a response
+        .withWebsocketTimeout(0L)        // ms for WebSocket connections (0 = no timeout)
+        .build();
+
+    KubernetesClient client = new KubernetesClientBuilder()
+        .withConfig(config)
+        .build();
+    ```
+
+    You can also set these via system properties or environment variables:
+
+    | System property | Environment variable | Default |
+    |---|---|---|
+    | `kubernetes.connection.timeout` | `KUBERNETES_CONNECTION_TIMEOUT` | `10000` ms |
+    | `kubernetes.request.timeout` | `KUBERNETES_REQUEST_TIMEOUT` | `10000` ms |
+
+    **Pod readiness wait timeout** (changed in v7 — see [migration guide](/guides/migration-v7)):
+
+    ```java
+    // Wait up to 5 seconds for a Pod to become ready before fetching logs
+    client.pods().withName(podName).withReadyWaitTimeout(5000).getLog();
+    ```
+  </Accordion>
+
+  <Accordion title="What threading concerns are there?">
+    Thread utilization depends primarily on the HTTP client implementation in use.
+
+    **OkHttp:** maintains a thread pool and dedicates 2 threads per WebSocket connection. With many Informers or Watches this can result in a large number of threads.
+
+    **Vert.x, JDK, and Jetty clients:** maintain a smaller shared worker pool (typically sized by the number of available processors) plus one or more selector/coordinator threads. The same threads are shared across all Informers and Watches regardless of how many you run.
+
+    **Watcher and event handler callbacks** are not invoked directly by an HTTP client thread — the ordering guarantee is maintained while allowing your callbacks to tolerate some blocking. However, you should avoid truly long-running operations in callbacks. A queue build-up from slow callbacks can eventually cause memory issues.
+
+    <Note>
+      It is recommended that logic in Watchers, `ExecListener`, `ResourceEventHandler`, Predicates, Interceptors, and `LeaderCallback` implementations does not execute long-running tasks.
+    </Note>
+
+    **Controlling the task thread pool:** the client maintains a separate cached thread pool for scheduled tasks and WebSocket-triggered work. To take control of it:
+
+    ```java
+    ExecutorService executor = Executors.newFixedThreadPool(10);
+    KubernetesClient client = new KubernetesClientBuilder()
+        .withExecutor(executor)
+        .build();
+    ```
+
+    <Warning>
+      Over-constraining this thread pool will cause event processing queues to build up. Use a sufficiently large pool or the default unbounded cached pool.
+    </Warning>
+
+    **Port forwarding** uses one thread per `PortForward` plus one additional thread per socket connection.
+  </Accordion>
+
+  <Accordion title="How do I configure logging?">
+    The Fabric8 client uses [SLF4J](https://www.slf4j.org/) as its logging facade. You can back it with any compatible logging framework (Logback, Log4j 2, JUL, etc.).
+
+    All client log entries are rooted at the `io.fabric8` logger context. Configure your logging framework to control verbosity:
+
+    ```xml
+    <!-- Logback example: set all Fabric8 logging to WARN -->
+    <logger name="io.fabric8" level="WARN"/>
+    ```
+
+    **Debugging Pod exec operations** (including file copy): enable `DEBUG` on the exec DSL context to see `stdErr` and `stdOut` in your logs:
+
+    ```xml
+    <logger name="io.fabric8.kubernetes.client.dsl.internal" level="DEBUG"/>
+    ```
+
+    Third-party dependencies (including the HTTP client implementation) use their own separate logger contexts.
+  </Accordion>
+
+  <Accordion title="How does the client handle automatic retries?">
+    The client automatically retries failed requests using an exponential backoff strategy. The defaults are:
+
+    | Setting | Default | System property | Environment variable |
+    |---|---|---|---|
+    | Retry limit | `10` | `kubernetes.request.retry.backoffLimit` | `KUBERNETES_REQUEST_RETRY_BACKOFFLIMIT` |
+    | Backoff interval | `100` ms | `kubernetes.request.retry.backoffInterval` | `KUBERNETES_REQUEST_RETRY_BACKOFFINTERVAL` |
+
+    **When writing tests** that assert 4xx/5xx error responses, disable retries to keep tests fast and deterministic:
+
+    ```java
+    client.getConfiguration().setRequestRetryBackoffLimit(0);
+    ```
+
+    Without this, a mock server returning a `500` or `429` once will be retried up to 10 times, and subsequent retries will typically receive a `404` from the mock server — producing confusing test failures.
+  </Accordion>
+
+  <Accordion title="How does proxy configuration work?">
+    The client loads proxy settings from the following sources, in decreasing order of precedence:
+
+    1. `ConfigBuilder.withHttpProxy(...)` / `ConfigBuilder.withHttpsProxy(...)`
+    2. The `proxy-url` field in the cluster entry of `~/.kube/config`
+    3. `HTTPS_PROXY` environment variable (for HTTPS API servers) or `HTTP_PROXY` (for plain HTTP)
+    4. Java system properties `https.proxyHost` / `http.proxyHost`
+
+    Supported URL schemes: `http`, `https`, and `socks5`.
+
+    **`NO_PROXY` format:** use domain prefixes without wildcards, following the [GNU Wget spec](https://www.gnu.org/software/wget/manual/html_node/Proxies.html):
+
+    ```bash
+    # Correct — use a leading dot for domain suffix matching
+    NO_PROXY=localhost,127.0.0.1,.google.com,.github.com
+
+    # Incorrect — wildcard * is not supported
+    NO_PROXY=localhost,127.0.0.1,*.google.com,*.github.com
+    ```
+  </Accordion>
+
+  <Accordion title="How does optimistic locking work with resource versions?">
+    Locking behavior varies by operation:
+
+    - **`update`, `patch`, `edit`, `serverSideApply`** — locked to the `resourceVersion` on the item. To opt out, set `resourceVersion` to `null` before calling the operation (the client will fetch the latest version before a `PUT`, or let the server handle conflicts for a patch):
+
+      ```java
+      resource.accept(x -> {
+          x.getMetadata().setResourceVersion(null);
+          // make other modifications
+      });
+      ```
+
+    - **`delete`** — not locked by default. Use `lockResourceVersion()` if you need the delete to target a specific revision.
+
+    - **Scale, rolling restart, pause, resume** — unlocked by default, since you want these narrow operations to succeed even after an intervening change.
+
+    - **`createOrReplace` / `replace`** — deprecated. These methods were effectively unlocked (they retried with the freshest `resourceVersion`). Use the alternatives described below.
+
+    <Note>
+      When using Informers, do not modify resources obtained from the cache — especially do not alter `resourceVersion`.
+    </Note>
+  </Accordion>
+
+  <Accordion title="What should I use instead of `createOrReplace` and `replace`?">
+    **Server-side apply** is the recommended replacement for `createOrReplace`. It lets the server merge the desired state:
+
+    ```java
+    // When acting as a controller, force-resolve conflicts
+    client.resource(myResource).forceConflicts().serverSideApply();
+    ```
+
+    Caveats:
+    - `serverSideApply` treats list merging differently from client-side apply, which can produce unexpected results when other actors modify list items.
+    - If the item already has `managedFields` populated (e.g., from an Informer cache), construct a fresh object with only the desired state rather than modifying the cached object.
+
+    **`createOr` method** is a simpler drop-in replacement when server-side apply is not appropriate:
+
+    ```java
+    // Before
+    resource.createOrReplace(); // [!code --]
+
+    // After
+    resource.unlock().createOr(NonDeletingOperation::update); // [!code ++]
+    // or
+    resource.unlock().createOr(NonDeletingOperation::patch); // [!code ++]
+    ```
+
+    Use `unlock()` only if the item already has a `resourceVersion` and you want to skip optimistic locking. Omit it if you want concurrent-modification protection.
+  </Accordion>
+
+  <Accordion title="Why are my failure-scenario tests slow?">
+    The client retries up to 10 times with exponential backoff when it receives a non-2xx response. When a mock server returns a `429` or `500` once, the client retries — and subsequent retries hit a `404` (no more recorded responses), producing slow and confusing tests.
+
+    Disable retries in tests that assert error behavior:
+
+    ```java
+    @BeforeEach
+    void setUp() {
+        client.getConfiguration().setRequestRetryBackoffLimit(0);
+    }
+    ```
+  </Accordion>
+
+  <Accordion title="Does the client support IPv6 clusters?">
+    Yes. The Fabric8 Kubernetes Client and all bundled HTTP client implementations (Vert.x, OkHttp, JDK, Jetty) are compatible with IPv6 Kubernetes clusters. No additional configuration is required.
+  </Accordion>
+
+  <Accordion title="How do I use KubernetesClient in OSGi?">
+    The Fabric8 client provides `ManagedKubernetesClient` and `ManagedOpenShiftClient` as [OSGi Declarative Services](https://docs.osgi.org/specification/osgi.cmpn/7.0.0/service.component.html). The Service Component Runtime (SCR) feature must be enabled in your OSGi container.
+
+    **Apache Karaf example — enable SCR:**
+
+    ```xml
+    <plugin>
+      <groupId>org.apache.karaf.tooling</groupId>
+      <artifactId>karaf-maven-plugin</artifactId>
+      <version>${karaf.version}</version>
+      <configuration>
+        <startupFeatures>
+          <feature>scr</feature>
+        </startupFeatures>
+      </configuration>
+    </plugin>
+    ```
+
+    Place OSGi component configuration files in your assembly:
+
+    ```
+    src/main/resources/assembly/etc/
+    ├── io.fabric8.kubernetes.client.cfg
+    └── io.fabric8.openshift.client.cfg
+    ```
+
+    Once the declarative services are registered, inject the client:
+
+    ```java
+    @BeanInject
+    private KubernetesClient kubernetesClient;
+    ```
+
+    <Note>
+      As of v7, the client uses official OSGi Component annotations (`org.osgi.service.component.annotations.*`). Apache Felix SCR annotations are no longer supported.
+    </Note>
+  </Accordion>
+
+  <Accordion title="How do I check whether a specific API group is supported?">
+    The deprecated `SupportTestingClient.isSupported()` method was removed in v7. Use the replacement methods on `Client`:
+
+    ```java
+    // Check for any resource in an API group
+    boolean hasAppsGroup = client.hasApiGroup("apps", false);
+
+    // Check if a specific resource type is available
+    boolean supportsDeployments = client.supports(Deployment.class);
+
+    // For OpenShift API groups
+    boolean supportsRoute = openShiftClient.supportsOpenShiftAPIGroup("route.openshift.io");
+    ```
+  </Accordion>
+
+  <Accordion title="How do I work with custom resources (CRDs)?">
+    Define a Java class annotated with `@Group` and `@Version`, then use `client.resources()`:
+
+    ```java
+    @Group("example.com")
+    @Version("v1")
+    public class MyResource extends CustomResource<MySpec, MyStatus>
+        implements Namespaced {}
+
+    // List all instances
+    KubernetesResourceList<MyResource> list = client
+        .resources(MyResource.class)
+        .inNamespace("default")
+        .list();
+
+    // Create an instance
+    MyResource resource = new MyResource();
+    resource.setSpec(new MySpec());
+    client.resources(MyResource.class)
+        .inNamespace("default")
+        .create(resource);
+    ```
+
+    For generating CRD YAML from your Java classes, see the [CRD Generator documentation](https://github.com/fabric8io/kubernetes-client/blob/main/doc/CRD-generator.md). For generating Java classes from existing CRD YAML, see the [Java Generator documentation](https://github.com/fabric8io/kubernetes-client/blob/main/doc/java-generation-from-CRD.md).
+  </Accordion>
+
+</AccordionGroup>

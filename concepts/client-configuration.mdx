@@ -1,0 +1,295 @@
+---
+title: "Client Configuration"
+description: "How to configure the Fabric8 Kubernetes Client using system properties, environment variables, kubeconfig auto-detection, and in-cluster service accounts."
+---
+
+The Fabric8 Kubernetes Client resolves its configuration from multiple sources, applied in a fixed priority order. Understanding this order is essential for controlling which cluster the client connects to and how it authenticates.
+
+## Configuration Priority Order
+
+<Steps>
+  <Step title="System Properties">
+    Java system properties (`-Dkubernetes.master=...`) have the highest priority and override all other sources.
+  </Step>
+  <Step title="Environment Variables">
+    Environment variables (e.g. `KUBERNETES_MASTER`) are checked if no matching system property is set.
+  </Step>
+  <Step title="Kubeconfig File">
+    If neither system properties nor environment variables provide cluster info, the client reads `~/.kube/config` (or the path in `KUBECONFIG`).
+  </Step>
+  <Step title="In-Cluster Service Account">
+    When running inside a Pod, the client reads the mounted service account token from `/var/run/secrets/kubernetes.io/serviceaccount/token` and the API server URL from the `KUBERNETES_SERVICE_HOST` / `KUBERNETES_SERVICE_PORT` environment variables.
+  </Step>
+</Steps>
+
+<Note>
+  Set `kubernetes.disable.autoConfig=true` (or `KUBERNETES_DISABLE_AUTOCONFIG=true`) to skip all automatic discovery and rely entirely on programmatic configuration via `ConfigBuilder`.
+</Note>
+
+## Creating a Client
+
+The simplest way to build a client is with zero configuration — it picks up everything automatically:
+
+```java
+// Reads kubeconfig, service account, env vars, or system properties automatically
+KubernetesClient client = new KubernetesClientBuilder().build();
+```
+
+To pass explicit configuration, use `ConfigBuilder`:
+
+```java
+Config config = new ConfigBuilder()
+    .withMasterUrl("https://mymaster.com")
+    .build();
+
+KubernetesClient client = new KubernetesClientBuilder()
+    .withConfig(config)
+    .build();
+```
+
+Always close the client when done to release HTTP connections and thread pools:
+
+```java
+try (KubernetesClient client = new KubernetesClientBuilder().build()) {
+    // use client
+}
+```
+
+## ConfigBuilder Examples
+
+### Disable Auto-Configuration
+
+```java
+// Disable all automatic configuration — rely entirely on programmatic settings
+System.setProperty("kubernetes.disable.autoConfig", "true");
+
+Config config = new ConfigBuilder()
+    .withMasterUrl("https://api.mycluster.example.com:6443")
+    .withOauthToken("my-token")
+    .build();
+
+KubernetesClient client = new KubernetesClientBuilder().withConfig(config).build();
+```
+
+### Token-Based Authentication
+
+```java
+Config config = new ConfigBuilder()
+    .withMasterUrl("https://api.mycluster.example.com:6443")
+    .withOauthToken("eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9...")
+    .build();
+
+KubernetesClient client = new KubernetesClientBuilder().withConfig(config).build();
+```
+
+### TLS Configuration
+
+```java
+// Trust a custom CA certificate
+Config config = new ConfigBuilder()
+    .withMasterUrl("https://api.mycluster.example.com:6443")
+    .withCaCertFile("/path/to/ca.crt")
+    .build();
+
+// Or use inline PEM data
+Config config = new ConfigBuilder()
+    .withMasterUrl("https://api.mycluster.example.com:6443")
+    .withCaCertData("LS0tLS1CRUdJTi...")   // base64-encoded PEM
+    .build();
+
+// Disable TLS verification (not recommended for production)
+Config config = new ConfigBuilder()
+    .withMasterUrl("https://api.mycluster.example.com:6443")
+    .withTrustCerts(true)
+    .build();
+```
+
+### mTLS (Client Certificates)
+
+```java
+Config config = new ConfigBuilder()
+    .withMasterUrl("https://api.mycluster.example.com:6443")
+    .withClientCertFile("/path/to/client.crt")
+    .withClientKeyFile("/path/to/client.key")
+    .withClientKeyPassphrase("secret")
+    .build();
+```
+
+### Timeouts and Retries
+
+```java
+Config config = new ConfigBuilder()
+    .withMasterUrl("https://api.mycluster.example.com:6443")
+    .withConnectionTimeout(10_000)       // 10 s
+    .withRequestTimeout(30_000)          // 30 s
+    .withRequestRetryBackoffLimit(5)     // max 5 retries
+    .withRequestRetryBackoffInterval(200) // initial backoff 200 ms
+    .build();
+```
+
+### Impersonation
+
+```java
+Config config = new ConfigBuilder()
+    .withImpersonateUsername("alice")
+    .withImpersonateGroup("developers")
+    .build();
+```
+
+## Kubeconfig Auto-Detection
+
+When no explicit configuration is provided, the client automatically reads the kubeconfig file:
+
+- Default path: `~/.kube/config`
+- Override with system property `kubeconfig` or environment variable `KUBECONFIG`
+
+The active context from the kubeconfig is used. To use a different context, you can parse the file yourself or set `kubernetes.auth.tryKubeConfig=false` to skip this step.
+
+```java
+// Point to a custom kubeconfig location
+System.setProperty("kubeconfig", "/opt/myapp/kubeconfig");
+KubernetesClient client = new KubernetesClientBuilder().build();
+```
+
+## In-Cluster Configuration (Service Account)
+
+When deployed inside a Kubernetes Pod, the client automatically detects the in-cluster environment:
+
+- **Token**: read from `/var/run/secrets/kubernetes.io/serviceaccount/token`
+- **CA Certificate**: read from `/var/run/secrets/kubernetes.io/serviceaccount/ca.crt`
+- **Namespace**: read from `/var/run/secrets/kubernetes.io/serviceaccount/namespace`
+- **API Server URL**: constructed from `KUBERNETES_SERVICE_HOST` and `KUBERNETES_SERVICE_PORT`
+
+No extra code is needed — the standard builder just works:
+
+```java
+// Automatically uses mounted service account when running inside a Pod
+KubernetesClient client = new KubernetesClientBuilder().build();
+```
+
+<Tip>
+  Make sure the Pod's ServiceAccount has the necessary RBAC permissions for the operations your application performs.
+</Tip>
+
+## Full Property Reference
+
+<Accordion title="All kubernetes.* / KUBERNETES_* configuration properties">
+
+| System Property / Environment Variable | Description | Default |
+|----------------------------------------|-------------|---------|
+| `kubernetes.disable.autoConfig` / `KUBERNETES_DISABLE_AUTOCONFIG` | Disable automatic configuration from kubeconfig, service account, env vars, and system properties | `false` |
+| `kubernetes.master` / `KUBERNETES_MASTER` | Kubernetes API server URL | `https://kubernetes.default.svc` |
+| `kubernetes.api.version` / `KUBERNETES_API_VERSION` | API version | `v1` |
+| `openshift.url` / `OPENSHIFT_URL` | OpenShift master URL | Kubernetes master URL |
+| `kubernetes.oapi.version` / `KUBERNETES_OAPI_VERSION` | OpenShift API version | `v1` |
+| `kubernetes.trust.certificates` / `KUBERNETES_TRUST_CERTIFICATES` | Trust all certificates (disable TLS verification) | `false` |
+| `kubernetes.disable.hostname.verification` / `KUBERNETES_DISABLE_HOSTNAME_VERIFICATION` | Disable TLS hostname verification | `false` |
+| `kubernetes.certs.ca.file` / `KUBERNETES_CERTS_CA_FILE` | Path to CA certificate file | |
+| `kubernetes.certs.ca.data` / `KUBERNETES_CERTS_CA_DATA` | Base64-encoded CA certificate data | |
+| `kubernetes.certs.client.file` / `KUBERNETES_CERTS_CLIENT_FILE` | Path to client certificate file | |
+| `kubernetes.certs.client.data` / `KUBERNETES_CERTS_CLIENT_DATA` | Base64-encoded client certificate data | |
+| `kubernetes.certs.client.key.file` / `KUBERNETES_CERTS_CLIENT_KEY_FILE` | Path to client key file | |
+| `kubernetes.certs.client.key.data` / `KUBERNETES_CERTS_CLIENT_KEY_DATA` | Base64-encoded client key data | |
+| `kubernetes.certs.client.key.algo` / `KUBERNETES_CERTS_CLIENT_KEY_ALGO` | Client key encryption algorithm | `RSA` |
+| `kubernetes.certs.client.key.passphrase` / `KUBERNETES_CERTS_CLIENT_KEY_PASSPHRASE` | Client key passphrase | |
+| `kubernetes.auth.basic.username` / `KUBERNETES_AUTH_BASIC_USERNAME` | Basic auth username | |
+| `kubernetes.auth.basic.password` / `KUBERNETES_AUTH_BASIC_PASSWORD` | Basic auth password | |
+| `kubernetes.auth.serviceAccount.token` / `KUBERNETES_AUTH_SERVICEACCOUNT_TOKEN` | Path to service account token file | `/var/run/secrets/kubernetes.io/serviceaccount/token` |
+| `kubernetes.auth.tryKubeConfig` / `KUBERNETES_AUTH_TRYKUBECONFIG` | Configure client from kubeconfig file | `true` |
+| `kubeconfig` / `KUBECONFIG` | Path to kubeconfig file | `~/.kube/config` |
+| `kubernetes.auth.tryServiceAccount` / `KUBERNETES_AUTH_TRYSERVICEACCOUNT` | Configure client from mounted service account | `true` |
+| `kubernetes.tryNamespacePath` / `KUBERNETES_TRYNAMESPACEPATH` | Read namespace from service account namespace file | `true` |
+| `kubernetes.auth.token` / `KUBERNETES_AUTH_TOKEN` | OAuth/Bearer token | |
+| `kubernetes.watch.reconnectInterval` / `KUBERNETES_WATCH_RECONNECTINTERVAL` | Watch reconnect interval in ms | `1000` |
+| `kubernetes.watch.reconnectLimit` / `KUBERNETES_WATCH_RECONNECTLIMIT` | Number of watch reconnect attempts (`-1` for infinite) | `-1` |
+| `kubernetes.connection.timeout` / `KUBERNETES_CONNECTION_TIMEOUT` | Connection timeout in ms (`0` for no timeout) | `10000` |
+| `kubernetes.request.timeout` / `KUBERNETES_REQUEST_TIMEOUT` | Read/request timeout in ms | `10000` |
+| `kubernetes.upload.connection.timeout` / `KUBERNETES_UPLOAD_CONNECTION_TIMEOUT` | Pod upload connection timeout in ms | `10000` |
+| `kubernetes.upload.request.timeout` / `KUBERNETES_UPLOAD_REQUEST_TIMEOUT` | Pod upload request timeout in ms | `120000` |
+| `kubernetes.request.retry.backoffLimit` / `KUBERNETES_REQUEST_RETRY_BACKOFFLIMIT` | Number of retry attempts (`-1` for infinite) | `10` |
+| `kubernetes.request.retry.backoffInterval` / `KUBERNETES_REQUEST_RETRY_BACKOFFINTERVAL` | Retry initial backoff interval in ms | `100` |
+| `kubernetes.rolling.timeout` / `KUBERNETES_ROLLING_TIMEOUT` | Rolling update timeout in ms | `900000` |
+| `kubernetes.logging.interval` / `KUBERNETES_LOGGING_INTERVAL` | Logging interval in ms | `20000` |
+| `kubernetes.scale.timeout` / `KUBERNETES_SCALE_TIMEOUT` | Scale timeout in ms | `600000` |
+| `kubernetes.websocket.timeout` / `KUBERNETES_WEBSOCKET_TIMEOUT` | WebSocket timeout in ms | `5000` |
+| `kubernetes.websocket.ping.interval` / `KUBERNETES_WEBSOCKET_PING_INTERVAL` | WebSocket ping interval in ms | `30000` |
+| `kubernetes.max.concurrent.requests` / `KUBERNETES_MAX_CONCURRENT_REQUESTS` | Max concurrent HTTP requests | `64` |
+| `kubernetes.max.concurrent.requests.per.host` / `KUBERNETES_MAX_CONCURRENT_REQUESTS_PER_HOST` | Max concurrent requests per host | `5` |
+| `kubernetes.impersonate.username` / `KUBERNETES_IMPERSONATE_USERNAME` | `Impersonate-User` HTTP header value | |
+| `kubernetes.impersonate.group` / `KUBERNETES_IMPERSONATE_GROUP` | `Impersonate-Group` HTTP header value | |
+| `kubernetes.tls.versions` / `KUBERNETES_TLS_VERSIONS` | TLS versions (comma-separated) | `TLSv1.2,TLSv1.3` |
+| `kubernetes.truststore.file` / `KUBERNETES_TRUSTSTORE_FILE` | Path to Java truststore file | |
+| `kubernetes.truststore.passphrase` / `KUBERNETES_TRUSTSTORE_PASSPHRASE` | Truststore passphrase | |
+| `kubernetes.keystore.file` / `KUBERNETES_KEYSTORE_FILE` | Path to Java keystore file | |
+| `kubernetes.keystore.passphrase` / `KUBERNETES_KEYSTORE_PASSPHRASE` | Keystore passphrase | |
+| `no.proxy` / `NO_PROXY` | Comma-separated list of hosts to bypass proxy | |
+| `http.proxy` / `HTTP_PROXY` | Proxy URL for HTTP requests | |
+| `https.proxy` / `HTTPS_PROXY` | Proxy URL for HTTPS requests | |
+
+</Accordion>
+
+## Setting Properties
+
+<Tabs>
+  <Tab title="System Properties">
+    Set via JVM arguments at startup or programmatically before building the client:
+
+    ```bash
+    java -Dkubernetes.master=https://api.mycluster.example.com:6443 \
+         -Dkubernetes.auth.token=eyJhbGci... \
+         -jar myapp.jar
+    ```
+
+    ```java
+    // Programmatically (must be set before building the client)
+    System.setProperty("kubernetes.master", "https://api.mycluster.example.com:6443");
+    System.setProperty("kubernetes.trust.certificates", "false");
+    System.setProperty("kubernetes.connection.timeout", "15000");
+
+    KubernetesClient client = new KubernetesClientBuilder().build();
+    ```
+  </Tab>
+  <Tab title="Environment Variables">
+    Set environment variables before starting the JVM process:
+
+    ```bash
+    export KUBERNETES_MASTER=https://api.mycluster.example.com:6443
+    export KUBERNETES_AUTH_TOKEN=eyJhbGci...
+    export KUBERNETES_CONNECTION_TIMEOUT=15000
+    export KUBECONFIG=/opt/myapp/kubeconfig
+
+    java -jar myapp.jar
+    ```
+
+    In a Kubernetes Pod manifest:
+
+    ```yaml
+    env:
+      - name: KUBERNETES_MASTER
+        value: "https://api.mycluster.example.com:6443"
+      - name: KUBERNETES_AUTH_TOKEN
+        valueFrom:
+          secretKeyRef:
+            name: my-token-secret
+            key: token
+    ```
+  </Tab>
+</Tabs>
+
+## Adapting the Client
+
+The client supports adapting to extended client types without rebuilding. When running against an OpenShift cluster:
+
+```java
+KubernetesClient client = new KubernetesClientBuilder().build();
+
+// Check first to avoid exceptions on non-OpenShift clusters
+if (client.isAdaptable(OpenShiftClient.class)) {
+    OpenShiftClient osClient = client.adapt(OpenShiftClient.class);
+    // osClient shares the same underlying HTTP client and thread pools
+}
+```
+
+<Warning>
+  Calling `close()` on any adapted instance (or the original) releases all shared resources. None of the adapted instances will be usable after that point.
+</Warning>

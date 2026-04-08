@@ -1,0 +1,587 @@
+---
+title: "Resource Operations"
+description: "Complete reference for CRUD operations on Kubernetes resources using the Fabric8 client: get, list, create, update, patch, apply, delete, and waiting for conditions."
+---
+
+The Fabric8 Kubernetes Client provides a consistent set of operations across all resource types. Every resource supports the same core verbs: **get**, **list**, **create**, **update**, **patch**, **apply**, and **delete**. Additional operations like `edit()`, `waitUntilReady()`, and `waitUntilCondition()` are available on named resource handles.
+
+## Get
+
+Retrieve a single resource by name. Returns `null` if the resource does not exist.
+
+```java
+// Get a Pod by name
+Pod pod = client.pods()
+    .inNamespace("default")
+    .withName("nginx-pod")
+    .get();
+
+// Get a Deployment
+Deployment deploy = client.apps()
+    .deployments()
+    .inNamespace("production")
+    .withName("my-api")
+    .get();
+
+// Get a cluster-scoped resource
+Namespace ns = client.namespaces()
+    .withName("my-namespace")
+    .get();
+```
+
+## List
+
+List resources in a namespace or across all namespaces. Supports label and field selectors.
+
+```java
+// List all Pods in a namespace
+PodList pods = client.pods().inNamespace("default").list();
+
+// List with label selector
+PodList filteredPods = client.pods()
+    .inNamespace("default")
+    .withLabel("app", "nginx")
+    .list();
+
+// List across all namespaces
+PodList allPods = client.pods().inAnyNamespace().list();
+
+// List Deployments with multiple labels
+DeploymentList deploys = client.apps()
+    .deployments()
+    .inNamespace("production")
+    .withLabel("tier", "frontend")
+    .withLabel("env", "prod")
+    .list();
+```
+
+## Create
+
+<Tabs>
+  <Tab title="Builder Pattern">
+    Build a resource object with the fluent builder, then create it:
+
+    ```java
+    // Create a Namespace
+    Namespace ns = client.namespaces().create(
+        new NamespaceBuilder()
+            .withNewMetadata()
+                .withName("my-namespace")
+                .addToLabels("team", "backend")
+            .endMetadata()
+            .build()
+    );
+
+    // Create a ConfigMap
+    ConfigMap cm = client.configMaps()
+        .inNamespace("default")
+        .resource(
+            new ConfigMapBuilder()
+                .withNewMetadata()
+                    .withName("app-config")
+                .endMetadata()
+                .addToData("database.host", "postgres.default.svc")
+                .addToData("database.port", "5432")
+                .build()
+        )
+        .create();
+
+    // Create a full Deployment
+    Deployment deployment = new DeploymentBuilder()
+        .withNewMetadata()
+            .withName("nginx-deployment")
+            .addToLabels("app", "nginx")
+        .endMetadata()
+        .withNewSpec()
+            .withReplicas(3)
+            .withNewSelector()
+                .addToMatchLabels("app", "nginx")
+            .endSelector()
+            .withNewTemplate()
+                .withNewMetadata()
+                    .addToLabels("app", "nginx")
+                .endMetadata()
+                .withNewSpec()
+                    .addNewContainer()
+                        .withName("nginx")
+                        .withImage("nginx:1.25")
+                        .addNewPort().withContainerPort(80).endPort()
+                    .endContainer()
+                .endSpec()
+            .endTemplate()
+        .endSpec()
+        .build();
+
+    client.apps().deployments().inNamespace("default").resource(deployment).create();
+    ```
+  </Tab>
+  <Tab title="From File">
+    ```java
+    // Load a YAML manifest and create it
+    Pod pod = client.pods()
+        .inNamespace("default")
+        .load(new FileInputStream("pod.yaml"))
+        .create();
+
+    // Load a Deployment from classpath
+    Deployment deploy = client.apps()
+        .deployments()
+        .inNamespace("production")
+        .load(getClass().getResourceAsStream("/manifests/deploy.yaml"))
+        .create();
+    ```
+  </Tab>
+</Tabs>
+
+## Update (Full Replace)
+
+Replace an entire resource with a new version. The `update()` method sends a full `PUT` to the API server. The object must have its `resourceVersion` set (typically obtained via a prior `get()`).
+
+```java
+// Get the current version, modify it, and replace
+ConfigMap current = client.configMaps()
+    .inNamespace("default")
+    .withName("app-config")
+    .get();
+
+current.getData().put("new-key", "new-value");
+
+ConfigMap updated = client.configMaps()
+    .inNamespace("default")
+    .resource(current)
+    .update();
+```
+
+## Edit (Read-Modify-Write)
+
+The `edit()` method handles the get-modify-replace cycle atomically using a `UnaryOperator`:
+
+```java
+// Add a label to a Namespace
+Namespace ns = client.namespaces()
+    .withName("my-namespace")
+    .edit(n -> new NamespaceBuilder(n)
+        .editMetadata()
+            .addToLabels("environment", "production")
+        .endMetadata()
+        .build()
+    );
+
+// Scale a Deployment to 2 replicas
+Deployment deploy = client.apps()
+    .deployments()
+    .inNamespace("default")
+    .withName("nginx-deployment")
+    .edit(d -> new DeploymentBuilder(d)
+        .editSpec()
+            .withReplicas(2)
+        .endSpec()
+        .build()
+    );
+
+// Update ConfigMap data
+ConfigMap cm = client.configMaps()
+    .inNamespace("default")
+    .withName("app-config")
+    .edit(c -> new ConfigMapBuilder(c)
+        .addToData("log-level", "DEBUG")
+        .build()
+    );
+```
+
+## Patch
+
+Patch operations modify only the fields you specify, leaving everything else untouched.
+
+<Tabs>
+  <Tab title="JSON Merge Patch">
+    JSON Merge Patch replaces or removes top-level fields. Set a field to `null` to remove it.
+
+    ```java
+    // Patch using a partial JSON string (JSON Merge Patch, RFC 7396)
+    Pod patched = client.pods()
+        .inNamespace("default")
+        .withName("my-pod")
+        .patch(PatchContext.of(PatchType.JSON_MERGE_PATCH),
+              "{\"metadata\":{\"labels\":{\"patched\":\"true\"}}}");
+    ```
+  </Tab>
+  <Tab title="Strategic Merge Patch">
+    Strategic Merge Patch understands Kubernetes merge keys and can add to lists (e.g. containers) instead of replacing them:
+
+    ```java
+    // Strategic Merge Patch — adds to existing list fields
+    Deployment patched = client.apps()
+        .deployments()
+        .inNamespace("default")
+        .withName("my-deployment")
+        .patch(PatchContext.of(PatchType.STRATEGIC_MERGE_PATCH),
+              """
+              {
+                "spec": {
+                  "template": {
+                    "spec": {
+                      "containers": [{
+                        "name": "nginx",
+                        "image": "nginx:1.25.1"
+                      }]
+                    }
+                  }
+                }
+              }
+              """);
+    ```
+  </Tab>
+  <Tab title="JSON Patch (RFC 6902)">
+    JSON Patch applies a sequence of operations (`add`, `remove`, `replace`, `move`, `copy`, `test`):
+
+    ```java
+    // JSON Patch — precise field operations
+    Pod patched = client.pods()
+        .inNamespace("default")
+        .withName("my-pod")
+        .patch(PatchContext.of(PatchType.JSON_PATCH),
+              "[{\"op\":\"replace\",\"path\":\"/spec/containers/0/image\",\"value\":\"nginx:1.25.1\"}]");
+    ```
+  </Tab>
+  <Tab title="Patch Status">
+    Update only the status subresource:
+
+    ```java
+    // Patch status of a Custom Resource
+    cronTabClient
+        .inNamespace("default")
+        .resource(updatedCronTab)
+        .patchStatus();
+
+    // Edit status inline
+    cronTabClient
+        .inNamespace("default")
+        .resource(cronTab)
+        .editStatus(ct -> {
+            ct.getStatus().setReplicas(3);
+            return ct;
+        });
+    ```
+  </Tab>
+</Tabs>
+
+## Apply and Server-Side Apply
+
+`apply()` is the programmatic equivalent of `kubectl apply -f`. `serverSideApply()` delegates conflict resolution to the API server and is recommended for controllers and operators.
+
+```java
+// Server-side apply — create or update with field management
+Pod pod = new PodBuilder()
+    .withNewMetadata()
+        .withName("my-pod")
+    .endMetadata()
+    .withNewSpec()
+        .addNewContainer()
+            .withName("nginx")
+            .withImage("nginx:latest")
+        .endContainer()
+    .endSpec()
+    .build();
+
+Pod result = client.pods()
+    .inNamespace("default")
+    .resource(pod)
+    .serverSideApply();
+
+// Force field conflicts when other managers own the field
+Deployment deploy = client.apps()
+    .deployments()
+    .inNamespace("default")
+    .resource(deploymentObj)
+    .forceConflicts()
+    .serverSideApply();
+
+// Apply a list of resources atomically
+KubernetesList list = new KubernetesListBuilder()
+    .withItems(service, configMap, deployment)
+    .build();
+
+client.resourceList(list).inNamespace("default").serverSideApply();
+```
+
+<Note>
+  Server-side apply requires Kubernetes 1.18+. When multiple controllers manage different fields of the same resource, use `forceConflicts()` to override conflicting fields owned by other managers.
+</Note>
+
+## Delete
+
+<Tabs>
+  <Tab title="By Name">
+    ```java
+    // Delete a Pod by name
+    client.pods()
+        .inNamespace("default")
+        .withName("nginx-pod")
+        .delete();
+
+    // Delete a Deployment
+    client.apps()
+        .deployments()
+        .inNamespace("production")
+        .withName("old-deployment")
+        .delete();
+
+    // Delete a cluster-scoped resource
+    client.namespaces()
+        .withName("to-be-removed")
+        .delete();
+    ```
+  </Tab>
+  <Tab title="With Grace Period">
+    ```java
+    // Delete with a 30-second grace period (allows graceful shutdown)
+    client.pods()
+        .inNamespace("default")
+        .withName("my-pod")
+        .withGracePeriod(30)
+        .delete();
+
+    // Foreground deletion — wait for all dependents to be deleted
+    client.apps()
+        .deployments()
+        .inNamespace("default")
+        .withName("nginx-deployment")
+        .withPropagationPolicy(DeletionPropagation.FOREGROUND)
+        .withGracePeriod(10)
+        .delete();
+    ```
+  </Tab>
+  <Tab title="Cascading">
+    ```java
+    // Delete with cascading (default: true — also deletes owned resources)
+    client.apps()
+        .deployments()
+        .inNamespace("default")
+        .withName("nginx-deployment")
+        .cascading(true)
+        .delete();
+
+    // Orphan dependents (leave Pods running when deleting the Deployment)
+    client.apps()
+        .deployments()
+        .inNamespace("default")
+        .withName("nginx-deployment")
+        .withPropagationPolicy(DeletionPropagation.ORPHAN)
+        .delete();
+    ```
+  </Tab>
+  <Tab title="Multiple Resources">
+    ```java
+    // Delete multiple resources in one call
+    client.resourceList(pod1, pod2, pod3)
+        .inNamespace("default")
+        .delete();
+
+    // Delete all resources from a file
+    client.load(new FileInputStream("resources.yaml"))
+        .inNamespace("default")
+        .delete();
+
+    // Delete an externally-obtained resource
+    Pod externalPod = someMethod();
+    client.resource(externalPod).delete();
+    ```
+  </Tab>
+</Tabs>
+
+## Waiting for Conditions
+
+Block until a resource reaches a desired state. Both methods accept a timeout with a `TimeUnit`.
+
+### waitUntilReady
+
+Wait until the resource's ready condition is `true` (uses the standard Kubernetes readiness check for each resource type):
+
+```java
+// Wait up to 5 minutes for a Pod to be Ready
+Pod readyPod = client.pods()
+    .inNamespace("default")
+    .withName("nginx-pod")
+    .waitUntilReady(5, TimeUnit.MINUTES);
+
+// Create a Pod and wait for it to start
+Pod pod = client.pods()
+    .inNamespace("default")
+    .resource(podDefinition)
+    .create();
+
+pod = client.pods()
+    .resource(pod)
+    .waitUntilReady(2, TimeUnit.MINUTES);
+```
+
+### waitUntilCondition
+
+Wait until an arbitrary condition on the resource is satisfied:
+
+```java
+// Wait until a Pod reaches the Succeeded phase
+Pod completedPod = client.pods()
+    .inNamespace("default")
+    .withName("batch-job-pod")
+    .waitUntilCondition(
+        p -> "Succeeded".equals(p.getStatus().getPhase()),
+        10, TimeUnit.MINUTES
+    );
+
+// Wait until a Deployment has the desired number of ready replicas
+Deployment readyDeploy = client.apps()
+    .deployments()
+    .inNamespace("production")
+    .withName("my-api")
+    .waitUntilCondition(
+        d -> d.getStatus() != null
+            && d.getStatus().getReadyReplicas() != null
+            && d.getStatus().getReadyReplicas() >= 3,
+        5, TimeUnit.MINUTES
+    );
+
+// Wait for a custom resource condition
+CronTab readyCt = cronTabClient
+    .inNamespace("default")
+    .withName("my-crontab")
+    .waitUntilCondition(
+        ct -> ct.getStatus() != null && "Ready".equals(ct.getStatus().getPhase()),
+        3, TimeUnit.MINUTES
+    );
+```
+
+<Warning>
+  Both `waitUntilReady()` and `waitUntilCondition()` throw `KubernetesClientTimeoutException` if the condition is not met within the timeout. Always handle this exception in production code.
+</Warning>
+
+## Scale
+
+Resources that support scaling (`Deployment`, `ReplicaSet`, `StatefulSet`, `ReplicationController`) expose a `scale()` method:
+
+```java
+// Scale to 4 replicas
+client.apps()
+    .deployments()
+    .inNamespace("default")
+    .withName("nginx-deployment")
+    .scale(4);
+
+// Scale a StatefulSet
+client.apps()
+    .statefulSets()
+    .inNamespace("data")
+    .withName("postgres")
+    .scale(3);
+
+// Scale using a label selector
+client.apps()
+    .statefulSets()
+    .inNamespace("default")
+    .withLabel("app", "my-database")
+    .scale(4);
+```
+
+## Rollout Operations
+
+Deployments and StatefulSets support rollout management:
+
+```java
+// Trigger a rollout restart (equivalent to kubectl rollout restart)
+Deployment restarted = client.apps()
+    .deployments()
+    .inNamespace("default")
+    .withName("nginx-deployment")
+    .rolling()
+    .restart();
+
+// Pause a rollout
+Deployment paused = client.apps()
+    .deployments()
+    .inNamespace("default")
+    .withName("nginx-deployment")
+    .rolling()
+    .pause();
+
+// Resume a paused rollout
+Deployment resumed = client.apps()
+    .deployments()
+    .inNamespace("default")
+    .withName("nginx-deployment")
+    .rolling()
+    .resume();
+
+// Undo the last rollout
+Deployment rolled = client.apps()
+    .deployments()
+    .inNamespace("default")
+    .withName("nginx-deployment")
+    .rolling()
+    .undo();
+```
+
+## Update Image
+
+Update one or more container images in a workload without rebuilding the full object:
+
+```java
+// Single container
+Deployment deploy = client.apps()
+    .deployments()
+    .inNamespace("default")
+    .withName("nginx-controller")
+    .updateImage("nginx:1.25.1");
+
+// Multiple containers
+Map<String, String> images = new HashMap<>();
+images.put("nginx", "nginx:1.25.1");
+images.put("sidecar", "envoy:v1.28");
+
+Deployment deploy = client.apps()
+    .deployments()
+    .inNamespace("default")
+    .withName("nginx-deployment")
+    .updateImage(images);
+```
+
+## Status Subresource
+
+For resources with a `/status` subresource (common for custom resources and built-in workloads):
+
+```java
+// Replace the entire status
+cronTabClient
+    .inNamespace("default")
+    .resource(updatedCronTab)
+    .updateStatus();
+
+// Patch only the status
+cronTabClient
+    .inNamespace("default")
+    .resource(updatedCronTab)
+    .patchStatus();
+
+// Edit status inline using a lambda
+cronTabClient
+    .inNamespace("default")
+    .resource(cronTab)
+    .editStatus(ct -> {
+        ct.getStatus().setLastScheduleTime("2024-01-15T12:00:00Z");
+        return ct;
+    });
+```
+
+## Serialization
+
+Export any resource object to YAML or JSON for debugging or storage:
+
+```java
+// Serialize a resource to YAML string
+Pod pod = client.pods().inNamespace("default").withName("my-pod").get();
+String yaml = Serialization.asYaml(pod);
+System.out.println(yaml);
+
+// Serialize to JSON
+String json = Serialization.asJson(pod);
+```

@@ -1,0 +1,389 @@
+---
+title: "Knative Extension"
+description: "Use the Fabric8 Knative client to manage Knative Serving and Eventing resources with the same fluent DSL as core Kubernetes objects."
+---
+
+[Knative](https://knative.dev) extends Kubernetes with two subsystems:
+
+- **Serving** — runs serverless workloads that scale to zero and back up on demand.
+- **Eventing** — wires event sources, brokers, triggers, and channels together into event-driven architectures.
+
+The `knative-client` extension covers both, providing typed Java classes and a `KnativeClient` interface that mirrors the core `KubernetesClient` DSL.
+
+## Maven dependency
+
+```xml
+<dependency>
+  <groupId>io.fabric8</groupId>
+  <artifactId>knative-client</artifactId>
+  <version>${fabric8.version}</version>
+</dependency>
+```
+
+<Note>
+  You do not need to add `knative-model` separately — it is a transitive dependency of `knative-client`.
+</Note>
+
+## Creating a KnativeClient
+
+<Steps>
+  <Step title="Adapt from an existing KubernetesClient">
+    If you already have a `KubernetesClient` in scope, adapt it:
+
+    ```java
+    KubernetesClient client = new KubernetesClientBuilder().build();
+    KnativeClient kn = client.adapt(KnativeClient.class);
+    ```
+  </Step>
+  <Step title="Create a standalone client">
+    For standalone use, create a `DefaultKnativeClient`. It reads your `~/.kube/config` (or the `KUBECONFIG` environment variable) automatically:
+
+    ```java
+    try (KnativeClient kn = new DefaultKnativeClient()) {
+        // work with Knative resources
+    }
+    ```
+  </Step>
+  <Step title="Create with custom configuration">
+    Pass a `Config` object to override defaults:
+
+    ```java
+    Config config = new ConfigBuilder()
+        .withMasterUrl("https://my-cluster.example.com")
+        .withOauthToken("my-token")
+        .withNamespace("production")
+        .build();
+
+    try (KnativeClient kn = new KubernetesClientBuilder()
+            .withConfig(config)
+            .build()
+            .adapt(KnativeClient.class)) {
+        // work with Knative resources
+    }
+    ```
+  </Step>
+</Steps>
+
+## Serving resources
+
+Knative Serving resources live in the `serving.knative.dev` API group (v1). The client exposes them as top-level methods.
+
+### Services
+
+A Knative `Service` is the primary unit of deployment. It automatically manages `Routes`, `Configurations`, and `Revisions`.
+
+<CodeGroup>
+  ```java List services
+  ServiceList list = kn.services().inNamespace("default").list();
+  list.getItems().forEach(svc ->
+      System.out.println(svc.getMetadata().getName()));
+  ```
+
+  ```java Get a service
+  Service svc = kn.services()
+      .inNamespace("default")
+      .withName("hello-world")
+      .get();
+  ```
+
+  ```java Deploy a Knative Service
+  try (KnativeClient kn = new DefaultKnativeClient()) {
+      Service service = new ServiceBuilder()
+          .withNewMetadata()
+              .withName("helloworld-go")
+          .endMetadata()
+          .withNewSpec()
+              .withNewTemplate()
+                  .withNewSpec()
+                      .addToContainers(new ContainerBuilder()
+                          .withImage("gcr.io/knative-samples/helloworld-go")
+                          .addNewEnv()
+                              .withName("TARGET")
+                              .withValue("Go Sample V1")
+                          .endEnv()
+                          .build())
+                  .endSpec()
+              .endTemplate()
+          .endSpec()
+          .build();
+
+      kn.services().inNamespace("default").resource(service).serverSideApply();
+  }
+  ```
+
+  ```java Delete a service
+  kn.services()
+      .inNamespace("default")
+      .withName("helloworld-go")
+      .delete();
+  ```
+</CodeGroup>
+
+### Routes
+
+Routes control how traffic is distributed across Revisions. They are normally managed by the `Service`, but you can query them independently.
+
+```java
+RouteList routes = kn.routes().inNamespace("default").list();
+routes.getItems().forEach(route ->
+    System.out.println(route.getMetadata().getName() + " -> "
+        + route.getStatus().getUrl()));
+```
+
+### Revisions
+
+Revisions are immutable snapshots of code and configuration. Every change to a `Service` template creates a new `Revision`.
+
+```java
+// List all revisions for a given namespace
+RevisionList revisions = kn.revisions().inNamespace("default").list();
+
+// Delete an old revision
+kn.revisions()
+    .inNamespace("default")
+    .withName("helloworld-go-00001")
+    .delete();
+```
+
+### Configurations
+
+A `Configuration` holds the desired state (image, env, resources) that drives Revision creation. Inspect it to understand what version is currently deployed.
+
+```java
+Configuration config = kn.configurations()
+    .inNamespace("default")
+    .withName("helloworld-go")
+    .get();
+
+System.out.println("Latest revision: "
+    + config.getStatus().getLatestReadyRevisionName());
+```
+
+### DomainMappings
+
+`DomainMapping` (serving.knative.dev/v1beta1) maps a custom domain name to a Knative Service.
+
+```java
+DomainMapping dm = new DomainMappingBuilder()
+    .withNewMetadata()
+        .withName("www.example.com")
+        .withNamespace("default")
+    .endMetadata()
+    .withNewSpec()
+        .withNewRef()
+            .withApiVersion("serving.knative.dev/v1")
+            .withKind("Service")
+            .withName("helloworld-go")
+        .endRef()
+    .endSpec()
+    .build();
+
+kn.domainMappings().inNamespace("default").resource(dm).create();
+```
+
+## Eventing resources
+
+Knative Eventing resources live under the `eventing.knative.dev` and `messaging.knative.dev` API groups.
+
+### Brokers and Triggers
+
+A `Broker` is an event bus. `Triggers` subscribe to events on a Broker and forward them to a sink.
+
+<CodeGroup>
+  ```java Create a Broker
+  Broker broker = new BrokerBuilder()
+      .withNewMetadata()
+          .withName("default")
+          .withNamespace("default")
+      .endMetadata()
+      .build();
+
+  kn.brokers().inNamespace("default").resource(broker).create();
+  ```
+
+  ```java Create a Trigger
+  Trigger trigger = new TriggerBuilder()
+      .withNewMetadata()
+          .withName("my-trigger")
+          .withNamespace("default")
+      .endMetadata()
+      .withNewSpec()
+          .withBroker("default")
+          .withNewSubscriber()
+              .withNewRef()
+                  .withApiVersion("v1")
+                  .withKind("Service")
+                  .withName("event-display")
+              .endRef()
+          .endSubscriber()
+      .endSpec()
+      .build();
+
+  kn.triggers().inNamespace("default").resource(trigger).create();
+  ```
+
+  ```java List Brokers and Triggers
+  BrokerList brokers = kn.brokers().inNamespace("default").list();
+  TriggerList triggers = kn.triggers().inNamespace("default").list();
+  ```
+</CodeGroup>
+
+### Channels and Subscriptions
+
+`Channels` are ordered event pipelines. `Subscriptions` connect a channel to a subscriber service.
+
+```java
+// List InMemoryChannels
+InMemoryChannelList channels = kn.inMemoryChannels().inNamespace("default").list();
+
+// List all generic Channels
+ChannelList allChannels = kn.channels().inNamespace("default").list();
+
+// List Subscriptions
+SubscriptionList subs = kn.subscriptions().inNamespace("default").list();
+```
+
+### Flows: Sequences and Parallels
+
+`Sequence` and `Parallel` are higher-level primitives for composing multi-step event processing pipelines.
+
+```java
+// List Sequences
+SequenceList sequences = kn.sequences().inNamespace("default").list();
+
+// List Parallels
+ParallelList parallels = kn.parallels().inNamespace("default").list();
+```
+
+## Event sources
+
+Event sources produce events and route them to a sink. The client supports several built-in and contrib sources.
+
+| DSL method | Source type | API group |
+|---|---|---|
+| `kn.pingSources()` | `PingSource` | `sources.knative.dev/v1` |
+| `kn.apiServerSources()` | `ApiServerSource` | `sources.knative.dev/v1` |
+| `kn.sinkBindings()` | `SinkBinding` | `sources.knative.dev/v1` |
+| `kn.containerSources()` | `ContainerSource` | `sources.knative.dev/v1` |
+| `kn.kafkasSources()` | `KafkaSource` | `sources.knative.dev/v1beta1` |
+| `kn.gitHubSources()` | `GitHubSource` | `sources.knative.dev/v1alpha1` |
+| `kn.gitLabSources()` | `GitLabSource` | `sources.knative.dev/v1alpha1` |
+| `kn.prometheusSources()` | `PrometheusSource` | `sources.knative.dev/v1alpha1` |
+| `kn.awsSqsSources()` | `AwsSqsSource` | `sources.knative.dev/v1alpha1` |
+| `kn.couchDbSources()` | `CouchDbSource` | `sources.knative.dev/v1alpha1` |
+
+```java
+// Create a PingSource that sends an event every minute
+PingSource ping = new PingSourceBuilder()
+    .withNewMetadata()
+        .withName("test-ping")
+        .withNamespace("default")
+    .endMetadata()
+    .withNewSpec()
+        .withSchedule("*/1 * * * *")
+        .withContentType("application/json")
+        .withData("{\"message\": \"Hello world!\"}")
+        .withNewSink()
+            .withNewRef()
+                .withApiVersion("serving.knative.dev/v1")
+                .withKind("Service")
+                .withName("event-display")
+            .endRef()
+        .endSink()
+    .endSpec()
+    .build();
+
+kn.pingSources().inNamespace("default").resource(ping).create();
+```
+
+## Practical example: deploy and update a Knative Service
+
+The following end-to-end example creates a Knative Service, then updates it to point to a newer image revision using server-side apply:
+
+```java
+import io.fabric8.knative.client.DefaultKnativeClient;
+import io.fabric8.knative.client.KnativeClient;
+import io.fabric8.knative.serving.v1.Service;
+import io.fabric8.knative.serving.v1.ServiceBuilder;
+import io.fabric8.kubernetes.api.model.ContainerBuilder;
+
+public class KnativeServiceExample {
+
+    public static void main(String[] args) {
+        try (KnativeClient kn = new DefaultKnativeClient()) {
+            String namespace = "default";
+
+            // Step 1: deploy v1
+            Service v1 = new ServiceBuilder()
+                .withNewMetadata()
+                    .withName("my-app")
+                    .withNamespace(namespace)
+                .endMetadata()
+                .withNewSpec()
+                    .withNewTemplate()
+                        .withNewSpec()
+                            .addToContainers(new ContainerBuilder()
+                                .withImage("gcr.io/knative-samples/helloworld-go")
+                                .addNewEnv()
+                                    .withName("TARGET")
+                                    .withValue("v1")
+                                .endEnv()
+                                .build())
+                        .endSpec()
+                    .endTemplate()
+                .endSpec()
+                .build();
+
+            kn.services().inNamespace(namespace).resource(v1).serverSideApply();
+            System.out.println("Deployed v1");
+
+            // Step 2: update to v2 (creates a new Revision automatically)
+            Service v2 = new ServiceBuilder(v1)
+                .editSpec()
+                    .editTemplate()
+                        .editSpec()
+                            .editFirstContainer()
+                                .addNewEnv()
+                                    .withName("TARGET")
+                                    .withValue("v2")
+                                .endEnv()
+                            .endContainer()
+                        .endSpec()
+                    .endTemplate()
+                .endSpec()
+                .build();
+
+            kn.services().inNamespace(namespace).resource(v2).serverSideApply();
+            System.out.println("Deployed v2");
+
+            // Step 3: inspect current revisions
+            kn.revisions().inNamespace(namespace).list().getItems()
+                .forEach(r -> System.out.println("Revision: " + r.getMetadata().getName()));
+        }
+    }
+}
+```
+
+<Tip>
+  Use `serverSideApply()` instead of `create()` or `replace()` when you want Kubernetes to merge your desired state with the existing resource, which is the safest approach for Knative Services since the controller also writes fields to the object.
+</Tip>
+
+## Kafka resources
+
+The client includes support for Knative's Kafka-specific resources (requires Knative Eventing with the Kafka broker add-on installed):
+
+```java
+// Kafka channels (messaging.knative.dev/v1beta1)
+KafkaChannelList kafkaChannels = kn.kafkaChannels().inNamespace("default").list();
+
+// Kafka event sources (sources.knative.dev/v1beta1)
+KafkaSourceList kafkaSources = kn.kafkasSources().inNamespace("default").list();
+
+// Kafka bindings (bindings.knative.dev/v1beta1)
+KafkaBindingList kafkaBindings = kn.kafkaBindings().inNamespace("default").list();
+```
+
+## Related pages
+
+- [Extensions Overview](/guides/extensions-overview) — all available Fabric8 extensions
+- [Tekton Extension](/guides/tekton) — CI/CD pipeline resources

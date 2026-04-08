@@ -1,0 +1,123 @@
+{
+  "projectType": "sdk-library",
+  "projectName": "Fabric8 Kubernetes Client",
+  "projectDescription": "A Java client library that provides full access to the Kubernetes and OpenShift REST APIs via a fluent DSL.",
+  "theme": "aspen",
+  "primaryColor": "#f19150",
+  "lightColor": "#2b66a9",
+  "darkColor": "#9db6d3",
+  "navigation": {
+    "tabs": [
+      {
+        "tab": "Documentation",
+        "groups": [
+          {
+            "group": "Get Started",
+            "pages": [
+              "introduction",
+              "quickstart",
+              "installation"
+            ]
+          },
+          {
+            "group": "Core Concepts",
+            "pages": [
+              "concepts/client-configuration",
+              "concepts/dsl-overview",
+              "concepts/resource-operations"
+            ]
+          },
+          {
+            "group": "Working with Resources",
+            "pages": [
+              "resources/workloads",
+              "resources/networking",
+              "resources/configuration",
+              "resources/custom-resources",
+              "resources/openshift"
+            ]
+          },
+          {
+            "group": "Advanced Usage",
+            "pages": [
+              "advanced/watches-informers",
+              "advanced/http-client",
+              "advanced/server-side-apply"
+            ]
+          }
+        ]
+      },
+      {
+        "tab": "Guides",
+        "groups": [
+          {
+            "group": "Testing",
+            "pages": [
+              "guides/mock-server",
+              "guides/kube-api-test"
+            ]
+          },
+          {
+            "group": "Code Generation",
+            "pages": [
+              "guides/crd-generator",
+              "guides/java-generator"
+            ]
+          },
+          {
+            "group": "Extensions",
+            "pages": [
+              "guides/extensions-overview",
+              "guides/knative",
+              "guides/tekton"
+            ]
+          },
+          {
+            "group": "Migration & FAQ",
+            "pages": [
+              "guides/migration-v7",
+              "guides/faq"
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  "keyFeatures": [
+    "Fluent DSL for all Kubernetes and OpenShift REST APIs",
+    "Full CRUD operations on Pods, Deployments, Services, and 50+ resource types",
+    "Custom Resource (CRD) support with typed and typeless APIs",
+    "Watch and Informer support for real-time resource event handling",
+    "Pluggable HTTP client implementations (Vert.x, OkHttp, Jetty, JDK)",
+    "Built-in Kubernetes Mock Server for unit testing",
+    "OpenShift client with full support for OpenShift-specific resources",
+    "Extensions for Knative, Tekton, Istio, Volcano, Cert Manager, and more",
+    "CRD Generator to produce CRD YAML from Java classes",
+    "Java Generator to produce Java model classes from CRD YAML"
+  ],
+  "publicApiSurface": [
+    "KubernetesClient",
+    "KubernetesClientBuilder",
+    "OpenShiftClient",
+    "ConfigBuilder",
+    "CustomResource",
+    "client.pods()",
+    "client.apps().deployments()",
+    "client.services()",
+    "client.configMaps()",
+    "client.secrets()",
+    "client.batch().jobs()",
+    "client.network().networkPolicies()",
+    "client.resources(MyCustomResource.class)",
+    "client.resource(obj).serverSideApply()",
+    "client.informers()",
+    "@EnableKubernetesMockClient",
+    "@EnableKubeAPIServer",
+    "KubernetesMockServer",
+    "io.fabric8:kubernetes-client",
+    "io.fabric8:openshift-client",
+    "io.fabric8:kubernetes-client-api",
+    "io.fabric8:crd-generator-maven-plugin",
+    "io.fabric8:java-generator-maven-plugin"
+  ]
+}

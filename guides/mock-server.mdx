@@ -1,0 +1,457 @@
+---
+title: "Mock Server for Testing"
+description: "Use the Kubernetes mock server to write fast, reliable unit tests for code that talks to the Kubernetes API — no cluster required."
+---
+
+The `kubernetes-server-mock` module ships an in-process HTTP server that speaks the Kubernetes REST API. Your tests get a real `KubernetesClient` pointing at that server, so you test the actual client code paths rather than mocking the client itself.
+
+Two modes are available:
+
+<CardGroup cols={2}>
+  <Card title="CRUD mode" icon="database">
+    The server stores, reads, updates, and deletes resources in memory. Write tests that create resources and assert on the results — no expectations to wire up.
+  </Card>
+  <Card title="Expectations mode" icon="list-checks">
+    You declare exactly which HTTP requests the server should receive and what it returns. Use this when you need precise control over responses, errors, or WebSocket streams.
+  </Card>
+</CardGroup>
+
+<Tip>
+Prefer CRUD mode for most tests. It is simpler, requires no per-request setup, and produces tests that read like production code.
+</Tip>
+
+## Add the dependency
+
+<CodeGroup>
+
+```xml Maven
+<dependency>
+    <groupId>io.fabric8</groupId>
+    <artifactId>kubernetes-server-mock</artifactId>
+    <version>${fabric8.version}</version>
+    <scope>test</scope>
+</dependency>
+```
+
+```groovy Gradle
+testImplementation "io.fabric8:kubernetes-server-mock:${fabric8Version}"
+```
+
+</CodeGroup>
+
+The mock server pulls in `kubernetes-client` transitively, so you do not need a separate client dependency in test scope.
+
+## JUnit 5 integration
+
+Annotate your test class with `@EnableKubernetesMockClient`. The JUnit 5 extension automatically starts the server before your tests run and stops it afterwards. It also injects `KubernetesMockServer` and `KubernetesClient` into fields with those exact types.
+
+```java
+import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.client.server.mock.EnableKubernetesMockClient;
+import io.fabric8.kubernetes.client.server.mock.KubernetesMockServer;
+
+@EnableKubernetesMockClient
+class MyTest {
+    KubernetesMockServer server;
+    KubernetesClient client;
+}
+```
+
+<Note>
+Field injection uses the declared type, not the variable name. Declare fields with the exact types `KubernetesMockServer` and `KubernetesClient` (or `NamespacedKubernetesClient`).
+</Note>
+
+---
+
+## CRUD mode
+
+Enable CRUD mode with `@EnableKubernetesMockClient(crud = true)`. The mock server acts like a real Kubernetes API server: create, get, list, update, patch, and delete all work out of the box using an in-memory store.
+
+```java
+import io.fabric8.kubernetes.api.model.Pod;
+import io.fabric8.kubernetes.api.model.PodBuilder;
+import io.fabric8.kubernetes.api.model.PodList;
+import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.client.server.mock.EnableKubernetesMockClient;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+@EnableKubernetesMockClient(crud = true)
+class PodCrudTest {
+
+    KubernetesClient client;
+
+    @Test
+    void createAndGetPod() {
+        Pod pod = new PodBuilder()
+            .withNewMetadata()
+                .withName("my-pod")
+                .withNamespace("default")
+            .endMetadata()
+            .build();
+
+        client.pods().inNamespace("default").create(pod);
+
+        Pod result = client.pods().inNamespace("default").withName("my-pod").get();
+        assertThat(result).isNotNull();
+        assertThat(result.getMetadata().getName()).isEqualTo("my-pod");
+    }
+
+    @Test
+    void listPodsAcrossNamespaces() {
+        client.pods().inNamespace("ns1").create(
+            new PodBuilder().withNewMetadata().withName("pod1").endMetadata().build());
+        client.pods().inNamespace("ns2").create(
+            new PodBuilder().withNewMetadata().withName("pod2").endMetadata().build());
+
+        PodList all = client.pods().inAnyNamespace().list();
+        assertThat(all.getItems()).hasSize(2);
+    }
+
+    @Test
+    void deletePod() {
+        client.pods().inNamespace("default").create(
+            new PodBuilder().withNewMetadata().withName("disposable").endMetadata().build());
+
+        client.pods().inNamespace("default").withName("disposable").delete();
+
+        assertThat(client.pods().inNamespace("default").withName("disposable").get()).isNull();
+    }
+}
+```
+
+### Label selectors and edits in CRUD mode
+
+CRUD mode respects label selectors and supports editing resources with the fluent API:
+
+```java
+@EnableKubernetesMockClient(crud = true)
+class DeploymentCrudTest {
+
+    KubernetesClient client;
+
+    @Test
+    void listWithLabelSelector() {
+        for (int i = 1; i <= 3; i++) {
+            client.apps().deployments().inNamespace("ns-" + i)
+                .resource(new DeploymentBuilder()
+                    .withNewMetadata()
+                        .withName("deployment-" + i)
+                        .withNamespace("ns-" + i)
+                        .addToLabels("env", "prod-" + i)
+                    .endMetadata()
+                    .withNewSpec().endSpec()
+                    .build())
+                .create();
+        }
+
+        assertThat(client.apps().deployments()
+            .inAnyNamespace()
+            .withLabel("env", "prod-2")
+            .list().getItems())
+            .hasSize(1)
+            .extracting("metadata.name")
+            .containsExactly("deployment-2");
+    }
+
+    @Test
+    void editDeployment() {
+        client.apps().deployments().resource(
+            new DeploymentBuilder()
+                .withNewMetadata().withName("myapp").endMetadata()
+                .build())
+            .create();
+
+        var edited = client.apps().deployments().withName("myapp")
+            .edit(d -> new DeploymentBuilder(d)
+                .editMetadata().addToLabels("version", "v2").endMetadata()
+                .build());
+
+        assertThat(edited.getMetadata().getLabels()).containsEntry("version", "v2");
+    }
+}
+```
+
+---
+
+## Expectations mode
+
+Without `crud = true`, you declare what requests the server should receive and what it returns. Use this mode when you need to:
+
+- Return specific error codes (404, 409, 500)
+- Control response bodies precisely
+- Test retry and reconnect behaviour
+- Mock WebSocket streams for watches
+
+### Basic expectations
+
+```java
+import io.fabric8.kubernetes.api.model.Pod;
+import io.fabric8.kubernetes.api.model.PodBuilder;
+import io.fabric8.kubernetes.api.model.PodListBuilder;
+import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.client.server.mock.EnableKubernetesMockClient;
+import io.fabric8.kubernetes.client.server.mock.KubernetesMockServer;
+
+import java.net.HttpURLConnection;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+@EnableKubernetesMockClient
+class PodExpectationsTest {
+
+    KubernetesMockServer server;
+    KubernetesClient client;
+
+    @Test
+    void getPod() {
+        Pod pod = new PodBuilder()
+            .withNewMetadata().withName("my-pod").withNamespace("test").endMetadata()
+            .build();
+
+        server.expect()
+            .get()
+            .withPath("/api/v1/namespaces/test/pods/my-pod")
+            .andReturn(200, pod)
+            .once();
+
+        Pod result = client.pods().inNamespace("test").withName("my-pod").get();
+        assertThat(result).isNotNull();
+        assertThat(result.getMetadata().getName()).isEqualTo("my-pod");
+    }
+
+    @Test
+    void listPods() {
+        server.expect()
+            .withPath("/api/v1/namespaces/test/pods")
+            .andReturn(200, new PodListBuilder()
+                .addNewItem().withNewMetadata().withName("pod1").endMetadata().and()
+                .addNewItem().withNewMetadata().withName("pod2").endMetadata().and()
+                .build())
+            .once();
+
+        assertThat(client.pods().inNamespace("test").list().getItems()).hasSize(2);
+    }
+
+    @Test
+    void simulateNotFound() {
+        server.expect()
+            .get()
+            .withPath("/api/v1/namespaces/test/pods/missing")
+            .andReturn(HttpURLConnection.HTTP_NOT_FOUND, "")
+            .once();
+
+        Pod result = client.pods().inNamespace("test").withName("missing").get();
+        assertThat(result).isNull();
+    }
+}
+```
+
+### Cardinality: `.once()`, `.times(n)`, `.always()`
+
+| Method | Behaviour |
+|--------|-----------|
+| `.once()` | The expectation matches exactly one request, then is removed. |
+| `.times(n)` | The expectation matches up to `n` requests. |
+| `.always()` | The expectation matches every matching request indefinitely. |
+
+```java
+// Return a pod for every GET, regardless of how many calls are made
+server.expect()
+    .get()
+    .withPath("/api/v1/namespaces/default/pods/my-pod")
+    .andReturn(200, new PodBuilder().build())
+    .always();
+
+// Simulate a transient failure on the first call, then success
+server.expect()
+    .get()
+    .withPath("/api/v1/namespaces/default/pods/my-pod")
+    .andReturn(503, "")
+    .once();
+
+server.expect()
+    .get()
+    .withPath("/api/v1/namespaces/default/pods/my-pod")
+    .andReturn(200, pod)
+    .once();
+```
+
+---
+
+## Resetting expectations between tests
+
+In CRUD mode, call `server.reset()` to clear all stored resources and registered CRDs. This is useful when you share a server across multiple tests without restarting it between each one.
+
+```java
+@EnableKubernetesMockClient(crud = true)
+class ResetExampleTest {
+
+    KubernetesMockServer server;
+    KubernetesClient client;
+
+    @Test
+    void firstTest() {
+        client.configMaps().create(
+            new ConfigMapBuilder().withNewMetadata().withName("cm").endMetadata().build());
+        assertThat(client.configMaps().withName("cm").get()).isNotNull();
+    }
+
+    @Test
+    void afterReset() {
+        // Explicitly reset — the server is already clean between tests
+        // because the extension resets it, but you can call reset() manually
+        // mid-test if needed.
+        server.reset();
+        assertThat(client.configMaps().withName("cm").get()).isNull();
+    }
+}
+```
+
+<Note>
+The JUnit 5 extension resets the server between test methods automatically. You only need to call `server.reset()` manually when you want to clear state mid-test.
+</Note>
+
+---
+
+## Mocking WebSocket watch operations
+
+Use `andUpgradeToWebSocket()` to mock the WebSocket connection that `client.watch()` uses. You can emit events with delays to simulate real watch streams.
+
+```java
+import io.fabric8.kubernetes.api.model.Pod;
+import io.fabric8.kubernetes.api.model.PodBuilder;
+import io.fabric8.kubernetes.api.model.WatchEvent;
+import io.fabric8.kubernetes.client.Watch;
+import io.fabric8.kubernetes.client.Watcher;
+import io.fabric8.kubernetes.client.WatcherException;
+import io.fabric8.kubernetes.client.server.mock.EnableKubernetesMockClient;
+import io.fabric8.kubernetes.client.server.mock.KubernetesMockServer;
+
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+@EnableKubernetesMockClient(https = false)
+class WatchTest {
+
+    KubernetesMockServer server;
+    KubernetesClient client;
+
+    @Test
+    void watchPodDeletion() throws InterruptedException {
+        Pod pod = new PodBuilder()
+            .withNewMetadata()
+                .withName("pod1")
+                .withNamespace("test")
+                .withResourceVersion("1")
+            .endMetadata()
+            .build();
+
+        // Set up the WebSocket expectation
+        server.expect()
+            .withPath("/api/v1/namespaces/test/pods"
+                + "?allowWatchBookmarks=true"
+                + "&fieldSelector=metadata.name%3Dpod1"
+                + "&resourceVersion=1&watch=true")
+            .andUpgradeToWebSocket()
+            .open()
+            .waitFor(10L)
+            .andEmit(new WatchEvent(pod, "DELETED"))
+            .done()
+            .once();
+
+        CountDownLatch deleteLatch = new CountDownLatch(1);
+
+        try (Watch watch = client.pods()
+                .withName("pod1")
+                .withResourceVersion("1")
+                .watch(new Watcher<Pod>() {
+                    @Override
+                    public void eventReceived(Action action, Pod resource) {
+                        if (action == Action.DELETED) {
+                            deleteLatch.countDown();
+                        }
+                    }
+
+                    @Override
+                    public void onClose(WatcherException cause) {}
+                })) {
+
+            assertTrue(deleteLatch.await(10, TimeUnit.SECONDS));
+        }
+    }
+}
+```
+
+<Warning>
+WebSocket path matching is exact, including all query parameters. Use the path exactly as the client constructs it — inspect server request logs if a test hangs without receiving events.
+</Warning>
+
+---
+
+## Testing philosophy
+
+<AccordionGroup>
+  <Accordion title="Prefer CRUD mode">
+    CRUD mode tests read like production code and are resilient to internal client refactors. Expectations mode tests are tied to specific HTTP paths, which can break when the client changes how it constructs requests. Start with CRUD mode and reach for expectations mode only when you need behaviour CRUD mode cannot express (custom error codes, watch event sequences, reconnect logic).
+  </Accordion>
+  <Accordion title="Test through the client API">
+    Test the behaviour of your code by calling it with a real `KubernetesClient`, then asserting on the Kubernetes resources that result. Avoid unit-testing private methods or internal state. This is a form of black-box testing: if the observable API behaves correctly, the implementation is correct.
+  </Accordion>
+  <Accordion title="Avoid excessive Mockito">
+    Do not use Mockito to mock `KubernetesClient` or its DSL interfaces. The fluent DSL has many chained methods; mocking them is tedious and the resulting tests are fragile. The mock server gives you a real client that exercises the full code path.
+  </Accordion>
+  <Accordion title="Use AssertJ for assertions">
+    The project uses AssertJ (`assertThat(...)`) for fluent, readable assertions. Prefer AssertJ over JUnit 5 `Assertions` for all assertions except `assertThrows`.
+  </Accordion>
+</AccordionGroup>
+
+### Recommended test structure
+
+Use nested classes annotated with `@EnableKubernetesMockClient` to group related tests. Each nested class gets its own mock server lifecycle:
+
+```java
+class DeploymentServiceTest {
+
+    @EnableKubernetesMockClient(crud = true)
+    static class WhenCreatingDeployment {
+
+        KubernetesClient client;
+
+        @Nested
+        class WithValidInput {
+
+            private Deployment result;
+
+            @BeforeEach
+            void setUp() {
+                Deployment deployment = new DeploymentBuilder()
+                    .withNewMetadata().withName("myapp").endMetadata()
+                    .build();
+                result = client.apps().deployments()
+                    .inNamespace("default")
+                    .create(deployment);
+            }
+
+            @Test
+            void returnsCreatedDeployment() {
+                assertThat(result.getMetadata().getName()).isEqualTo("myapp");
+            }
+
+            @Test
+            void assignsUid() {
+                assertThat(result.getMetadata().getUid()).isNotNull();
+            }
+        }
+    }
+}
+```
+
+---
+
+## Further reading
+
+- [Testing Against a Real API Server](/guides/kube-api-test) — when mock server is not enough
+- Source: `kubernetes-tests/src/test/java/io/fabric8/kubernetes/client/mock/` — hundreds of real test examples

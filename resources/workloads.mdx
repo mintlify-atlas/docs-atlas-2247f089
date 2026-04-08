@@ -1,0 +1,556 @@
+---
+title: "Workloads"
+description: "Manage Kubernetes workload resources—Pods, Deployments, StatefulSets, DaemonSets, ReplicaSets, Jobs, and CronJobs—using the Fabric8 Kubernetes Client fluent DSL."
+---
+
+Fabric8 provides a fluent DSL for every Kubernetes workload resource. The pattern is consistent across all types: `client.<resource>()`, followed by namespace and name selectors, and then an operation like `get()`, `create()`, `delete()`, or `watch()`.
+
+<AccordionGroup>
+
+<Accordion title="Pods">
+
+Pods are accessed via `client.pods()`.
+
+**Basic CRUD**
+
+```java
+// List all pods in a namespace
+PodList podList = client.pods().inNamespace("default").list();
+
+// List pods with a label selector
+PodList podList = client.pods().inNamespace("default").withLabel("app", "nginx").list();
+
+// Get a specific pod
+Pod myPod = client.pods().inNamespace("default").withName("nginx-pod").get();
+
+// Create a pod
+Pod pod = new PodBuilder()
+    .withNewMetadata().withName("demo-pod").endMetadata()
+    .withNewSpec()
+    .addNewContainer()
+        .withName("nginx")
+        .withImage("nginx:1.25")
+        .addNewPort().withContainerPort(80).endPort()
+    .endContainer()
+    .endSpec()
+    .build();
+Pod createdPod = client.pods().inNamespace("default").resource(pod).create();
+
+// Edit a pod (add a label)
+client.pods().inNamespace("default").withName("nginx-pod").edit(
+    p -> new PodBuilder(p).editOrNewMetadata().addToLabels("env", "prod").endMetadata().build()
+);
+
+// Delete a pod
+client.pods().inNamespace("default").withName("nginx-pod").delete();
+```
+
+**Wait for readiness**
+
+```java
+// Wait up to 5 minutes for a pod to become ready
+Pod pod = client.pods().inNamespace("default").withName("nginx-pod")
+    .waitUntilReady(5, TimeUnit.MINUTES);
+
+// Wait for a custom condition
+Pod pod = client.pods().inNamespace("default").withName("nginx-pod")
+    .waitUntilCondition(
+        p -> "Succeeded".equals(p.getStatus().getPhase()),
+        1, TimeUnit.MINUTES
+    );
+```
+
+**Exec into a pod**
+
+```java
+// Execute a command and capture output
+ByteArrayOutputStream out = new ByteArrayOutputStream();
+try (ExecWatch watch = client.pods().inNamespace("default").withName("nginx-pod")
+    .writingOutput(out)
+    .writingError(System.err)
+    .exec("sh", "-c", "echo hello")) {
+    watch.exitCode().join();
+}
+System.out.println(out.toString());
+```
+
+Use `withTTY()` and `usingListener()` for interactive sessions:
+
+```java
+try (ExecWatch watch = client.pods().inNamespace("default").withName("nginx-pod")
+    .writingOutput(System.out)
+    .writingError(System.err)
+    .withTTY()
+    .usingListener(new ExecListener() {
+        @Override public void onOpen() { System.out.println("Session open"); }
+        @Override public void onFailure(Throwable t, Response r) { }
+        @Override public void onClose(int code, String reason) { System.out.println("Session closed"); }
+    })
+    .exec("sh")) {
+    watch.exitCode().join();
+}
+```
+
+**Stream logs**
+
+```java
+// Get full log as a string
+String log = client.pods().inNamespace("default").withName("nginx-pod").getLog();
+
+// Stream the last 10 lines to stdout
+LogWatch watch = client.pods().inNamespace("default").withName("nginx-pod")
+    .tailingLines(10)
+    .watchLog(System.out);
+
+// Additional log options
+client.pods().inNamespace("default").withName("nginx-pod")
+    .inContainer("sidecar")     // specific container
+    .sinceSeconds(300)           // last 5 minutes
+    .usingTimestamps()           // include timestamps
+    .getLog();
+```
+
+**Port forwarding**
+
+```java
+// Forward container port 8080 to local port 9090
+LocalPortForward portForward = client.pods().inNamespace("default")
+    .withName("nginx-pod")
+    .portForward(8080, 9090);
+
+// Use portForward.getLocalPort() to get the bound local port
+// Close it when done
+portForward.close();
+```
+
+**Copy files to/from a pod**
+
+```java
+// Upload a file to a pod
+client.pods().inNamespace("default").withName("nginx-pod")
+    .file("/tmp/config.json")
+    .upload(Paths.get("/local/config.json"));
+
+// Read a file from a pod
+try (InputStream is = client.pods().inNamespace("default").withName("nginx-pod")
+    .file("/etc/nginx/nginx.conf").read()) {
+    String content = new BufferedReader(new InputStreamReader(is))
+        .lines().collect(Collectors.joining("\n"));
+}
+```
+
+**Watch a pod**
+
+```java
+CountDownLatch deleteLatch = new CountDownLatch(1);
+Watch podWatch = client.pods().withName("nginx-pod").watch(new Watcher<>() {
+    @Override
+    public void eventReceived(Action action, Pod pod) {
+        if (action == Action.DELETED) {
+            deleteLatch.countDown();
+        }
+    }
+
+    @Override
+    public void onClose(WatcherException e) { }
+});
+deleteLatch.await(10, TimeUnit.MINUTES);
+podWatch.close();
+```
+
+**Apply from YAML**
+
+```java
+Pod myPod = client.pods().load(new FileInputStream("pod.yaml")).item();
+client.pods().inNamespace("default").resource(myPod).serverSideApply();
+```
+
+</Accordion>
+
+<Accordion title="Deployments">
+
+Deployments are accessed via `client.apps().deployments()`.
+
+**Basic CRUD**
+
+```java
+// Create a Deployment
+Deployment deployment = new DeploymentBuilder()
+    .withNewMetadata()
+        .withName("nginx-deployment")
+        .addToLabels("app", "nginx")
+    .endMetadata()
+    .withNewSpec()
+        .withReplicas(3)
+        .withNewSelector().addToMatchLabels("app", "nginx").endSelector()
+        .withNewTemplate()
+            .withNewMetadata().addToLabels("app", "nginx").endMetadata()
+            .withNewSpec()
+                .addNewContainer()
+                    .withName("nginx")
+                    .withImage("nginx:1.25")
+                    .addNewPort().withContainerPort(80).endPort()
+                .endContainer()
+            .endSpec()
+        .endTemplate()
+    .endSpec()
+    .build();
+
+client.apps().deployments().inNamespace("default").resource(deployment).create();
+
+// Get a deployment
+Deployment deploy = client.apps().deployments()
+    .inNamespace("default").withName("nginx-deployment").get();
+
+// List deployments
+DeploymentList list = client.apps().deployments().inNamespace("default").list();
+
+// Delete a deployment
+client.apps().deployments().inNamespace("default").withName("nginx-deployment").delete();
+```
+
+**Scale**
+
+```java
+client.apps().deployments().inNamespace("default").withName("nginx-deployment").scale(5);
+```
+
+**Update container image**
+
+```java
+// Single container
+Deployment updated = client.apps().deployments()
+    .inNamespace("default")
+    .withName("nginx-deployment")
+    .updateImage("nginx:1.26");
+
+// Multiple containers
+Map<String, String> images = new HashMap<>();
+images.put("nginx", "nginx:1.26");
+images.put("sidecar", "envoy:v1.28");
+client.apps().deployments()
+    .inNamespace("default")
+    .withName("nginx-deployment")
+    .updateImage(images);
+```
+
+**Rollout operations**
+
+```java
+// Restart (triggers a rolling restart)
+client.apps().deployments()
+    .inNamespace("default").withName("nginx-deployment")
+    .rolling().restart();
+
+// Pause a rolling update
+client.apps().deployments()
+    .inNamespace("default").withName("nginx-deployment")
+    .rolling().pause();
+
+// Resume a paused rollout
+client.apps().deployments()
+    .inNamespace("default").withName("nginx-deployment")
+    .rolling().resume();
+
+// Undo the last rollout
+client.apps().deployments()
+    .inNamespace("default").withName("nginx-deployment")
+    .rolling().undo();
+```
+
+**Edit inline**
+
+```java
+// Scale to 2 replicas via edit
+client.apps().deployments().inNamespace("default").withName("nginx-deployment").edit(
+    d -> new DeploymentBuilder(d).editSpec().withReplicas(2).endSpec().build()
+);
+```
+
+**Watch deployment logs**
+
+```java
+client.apps().deployments().inNamespace("default").withName("nginx-deployment")
+    .watchLog(System.out);
+```
+
+</Accordion>
+
+<Accordion title="StatefulSets">
+
+StatefulSets are accessed via `client.apps().statefulSets()`.
+
+```java
+// Create a StatefulSet with a volume claim template
+StatefulSet ss = new StatefulSetBuilder()
+    .withNewMetadata().withName("web").endMetadata()
+    .withNewSpec()
+        .withReplicas(3)
+        .withNewSelector().withMatchLabels(Collections.singletonMap("app", "nginx")).endSelector()
+        .withNewTemplate()
+            .withNewMetadata().addToLabels("app", "nginx").endMetadata()
+            .withNewSpec()
+                .addNewContainer()
+                    .withName("nginx").withImage("nginx:1.25")
+                    .addNewPort().withContainerPort(80).withName("web").endPort()
+                    .addNewVolumeMount().withName("www").withMountPath("/usr/share/nginx/html").endVolumeMount()
+                .endContainer()
+            .endSpec()
+        .endTemplate()
+        .addNewVolumeClaimTemplate()
+            .withNewMetadata().withName("www").endMetadata()
+            .withNewSpec()
+                .addToAccessModes("ReadWriteOnce")
+                .withNewResources()
+                    .withRequests(Collections.singletonMap("storage", new Quantity("1Gi")))
+                .endResources()
+            .endSpec()
+        .endVolumeClaimTemplate()
+    .endSpec()
+    .build();
+
+client.apps().statefulSets().inNamespace("default").resource(ss).create();
+
+// Scale
+client.apps().statefulSets().inNamespace("default").withName("web").scale(5);
+
+// Update image
+client.apps().statefulSets().inNamespace("default").withName("web").updateImage("nginx:1.26");
+
+// Rollout operations (same API as Deployments)
+client.apps().statefulSets().inNamespace("default").withName("web").rolling().restart();
+client.apps().statefulSets().inNamespace("default").withName("web").rolling().pause();
+client.apps().statefulSets().inNamespace("default").withName("web").rolling().resume();
+client.apps().statefulSets().inNamespace("default").withName("web").rolling().undo();
+```
+
+</Accordion>
+
+<Accordion title="DaemonSets">
+
+DaemonSets are accessed via `client.apps().daemonSets()`.
+
+```java
+// Create a DaemonSet (e.g. for log collection)
+DaemonSet ds = new DaemonSetBuilder()
+    .withNewMetadata()
+        .withName("fluentd-elasticsearch")
+        .addToLabels("k8s-app", "fluentd-logging")
+    .endMetadata()
+    .withNewSpec()
+        .withNewSelector().addToMatchLabels("name", "fluentd-elasticsearch").endSelector()
+        .withNewTemplate()
+            .withNewSpec()
+                .addNewToleration()
+                    .withKey("node-role.kubernetes.io/master")
+                    .withEffect("NoSchedule")
+                .endToleration()
+                .addNewContainer()
+                    .withName("fluentd-elasticsearch")
+                    .withImage("quay.io/fluentd_elasticsearch/fluentd:v2.5.2")
+                    .withNewResources()
+                        .addToLimits(Collections.singletonMap("memory", new Quantity("200Mi")))
+                        .addToRequests(Collections.singletonMap("cpu", new Quantity("100m")))
+                    .endResources()
+                    .addNewVolumeMount().withName("varlog").withMountPath("/var/log").endVolumeMount()
+                .endContainer()
+                .addNewVolume()
+                    .withName("varlog").withNewHostPath().withPath("/var/log").endHostPath()
+                .endVolume()
+            .endSpec()
+        .endTemplate()
+    .endSpec()
+    .build();
+
+client.apps().daemonSets().inNamespace("default").resource(ds).create();
+
+// List, delete, watch
+DaemonSetList dsList = client.apps().daemonSets().inNamespace("default").list();
+client.apps().daemonSets().inNamespace("default").withName("fluentd-elasticsearch").delete();
+```
+
+</Accordion>
+
+<Accordion title="ReplicaSets">
+
+ReplicaSets are accessed via `client.apps().replicaSets()`.
+
+```java
+// Create a ReplicaSet
+ReplicaSet rs = new ReplicaSetBuilder()
+    .withNewMetadata()
+        .withName("frontend")
+        .addToLabels("app", "guestbook")
+        .addToLabels("tier", "frontend")
+    .endMetadata()
+    .withNewSpec()
+        .withReplicas(3)
+        .withNewSelector()
+            .withMatchLabels(Collections.singletonMap("tier", "frontend"))
+        .endSelector()
+        .withNewTemplate()
+            .withNewMetadata().addToLabels("tier", "frontend").endMetadata()
+            .withNewSpec()
+                .addNewContainer()
+                    .withName("nginx").withImage("nginx:1.25")
+                .endContainer()
+            .endSpec()
+        .endTemplate()
+    .endSpec()
+    .build();
+
+client.apps().replicaSets().inNamespace("default").resource(rs).create();
+
+// Scale to 3 replicas
+client.apps().replicaSets().inNamespace("default").withName("frontend").scale(3);
+
+// Update image
+client.apps().replicaSets().inNamespace("default").withName("frontend").updateImage("nginx:1.26");
+
+// Delete
+client.apps().replicaSets().inNamespace("default").withName("frontend").delete();
+```
+
+</Accordion>
+
+<Accordion title="Jobs">
+
+Jobs are accessed via `client.batch().jobs()`.
+
+```java
+// Create a Job
+Job job = new JobBuilder()
+    .withApiVersion("batch/v1")
+    .withNewMetadata()
+        .withName("pi")
+        .withLabels(Collections.singletonMap("app", "pi-calculator"))
+    .endMetadata()
+    .withNewSpec()
+        .withNewTemplate()
+            .withNewSpec()
+                .addNewContainer()
+                    .withName("pi")
+                    .withImage("perl:5.34")
+                    .withArgs("perl", "-Mbignum=bpi", "-wle", "print bpi(2000)")
+                .endContainer()
+                .withRestartPolicy("Never")
+            .endSpec()
+        .endTemplate()
+    .endSpec()
+    .build();
+
+client.batch().jobs().inNamespace("default").resource(job).create();
+
+// List jobs
+JobList jobList = client.batch().jobs().inNamespace("default").list();
+
+// Watch jobs
+client.batch().jobs().inNamespace("default").watch(new Watcher<>() {
+    @Override
+    public void eventReceived(Action action, Job resource) {
+        System.out.println(action + ": " + resource.getMetadata().getName());
+    }
+
+    @Override
+    public void onClose(WatcherException cause) { }
+});
+
+// Delete
+client.batch().jobs().inNamespace("default").withName("pi").delete();
+```
+
+</Accordion>
+
+<Accordion title="CronJobs">
+
+CronJobs are accessed via `client.batch().cronjobs()`.
+
+```java
+// Create a CronJob that runs every minute
+CronJob cronJob = new CronJobBuilder()
+    .withNewMetadata()
+        .withName("hello")
+        .withLabels(Collections.singletonMap("app", "hello"))
+    .endMetadata()
+    .withNewSpec()
+        .withSchedule("*/1 * * * *")
+        .withNewJobTemplate()
+            .withNewSpec()
+                .withNewTemplate()
+                    .withNewSpec()
+                        .addNewContainer()
+                            .withName("hello")
+                            .withImage("busybox:1.35")
+                            .withArgs("/bin/sh", "-c", "date; echo Hello from Kubernetes")
+                        .endContainer()
+                        .withRestartPolicy("OnFailure")
+                    .endSpec()
+                .endTemplate()
+            .endSpec()
+        .endJobTemplate()
+    .endSpec()
+    .build();
+
+client.batch().cronjobs().inNamespace("default").resource(cronJob).create();
+
+// Update the schedule
+client.batch().cronjobs().inNamespace("default").withName("hello").edit(
+    cj -> new CronJobBuilder(cj).editSpec().withSchedule("0 * * * *").endSpec().build()
+);
+
+// List CronJobs
+CronJobList cronJobList = client.batch().cronjobs().inNamespace("default").list();
+
+// Delete
+client.batch().cronjobs().inNamespace("default").withName("hello").delete();
+```
+
+</Accordion>
+
+</AccordionGroup>
+
+## Apply from YAML
+
+Any workload resource can be loaded from YAML or JSON and applied to the cluster:
+
+```java
+// Load from file
+Deployment deployment = client.apps().deployments()
+    .load(new FileInputStream("deployment.yaml")).item();
+
+// Server-side apply (create or update)
+client.apps().deployments().inNamespace("default").resource(deployment).serverSideApply();
+```
+
+## Serializing resources to YAML
+
+```java
+Deployment deployment = client.apps().deployments()
+    .inNamespace("default").withName("nginx-deployment").get();
+
+String yaml = Serialization.asYaml(deployment);
+System.out.println(yaml);
+```
+
+## Delete options
+
+Control how dependent resources are deleted:
+
+```java
+// Delete with cascading (default — removes dependent pods)
+client.apps().deployments().inNamespace("default")
+    .withName("nginx-deployment").cascading(true).delete();
+
+// Use a specific propagation policy
+client.apps().deployments().inNamespace("default")
+    .withName("nginx-deployment")
+    .withPropagationPolicy(DeletionPropagation.FOREGROUND)
+    .delete();
+
+// With a grace period
+client.apps().deployments().inNamespace("default")
+    .withName("nginx-deployment")
+    .withPropagationPolicy(DeletionPropagation.FOREGROUND)
+    .withGracePeriod(30)
+    .delete();
+```

@@ -1,0 +1,157 @@
+---
+title: "Extensions Overview"
+description: "Fabric8 Kubernetes Client extensions provide typed DSL support for popular Kubernetes ecosystem projects such as Knative, Tekton, Istio, and more."
+---
+
+Extensions are separate Maven artifacts that build on top of the core `kubernetes-client`. Each extension ships its own model classes (generated from the project's CRD schemas) and a typed client interface that follows the same fluent DSL you already use for core Kubernetes resources.
+
+## How extensions work
+
+An extension client is obtained in one of two ways:
+
+<Tabs>
+  <Tab title="Adapt an existing client">
+    ```java
+    KubernetesClient client = new KubernetesClientBuilder().build();
+
+    // Obtain a typed extension client from an existing KubernetesClient
+    TektonClient tekton = client.adapt(TektonClient.class);
+    KnativeClient knative = client.adapt(KnativeClient.class);
+    ```
+
+    The `adapt()` call reuses the underlying HTTP connection and configuration of the parent client. All adapted instances share the same underlying resources — calling `close()` on **any** adapted instance (or the original) releases all shared resources, making all instances unusable. You do not need to call `close()` on every adapted instance, but be aware that closing any one of them closes all of them.
+  </Tab>
+  <Tab title="Create directly">
+    ```java
+    // Create a standalone extension client (reads kubeconfig automatically)
+    try (TektonClient tekton = new DefaultTektonClient()) {
+        // work with Tekton resources
+    }
+
+    try (KnativeClient knative = new DefaultKnativeClient()) {
+        // work with Knative resources
+    }
+    ```
+  </Tab>
+  <Tab title="Adapt and close together">
+    ```java
+    // Use try-with-resources when adapting — the adapted client wraps the base client
+    try (KubernetesClient client = new KubernetesClientBuilder().build();
+         TektonClient tekton = client.adapt(TektonClient.class)) {
+        tekton.v1().pipelines().inNamespace("default").list();
+    }
+    ```
+  </Tab>
+</Tabs>
+
+Once you have a typed client, all operations follow the same pattern as core resources:
+
+```java
+// list, get, create, delete — same DSL as pods/deployments
+List<Pipeline> pipelines = tektonClient.v1().pipelines().inNamespace("ci").list().getItems();
+```
+
+## Available extensions
+
+<CardGroup cols={2}>
+  <Card title="Knative" icon="wave-pulse" href="/guides/knative">
+    Serving (Services, Revisions, Routes, Configurations) and Eventing (Brokers, Triggers, Channels, Sources) resources.
+
+    **Maven artifact:** `io.fabric8:knative-client`
+  </Card>
+  <Card title="Tekton" icon="code-branch" href="/guides/tekton">
+    CI/CD pipeline resources: Pipelines, PipelineRuns, Tasks, TaskRuns, and Triggers.
+
+    **Maven artifact:** `io.fabric8:tekton-client`
+  </Card>
+  <Card title="Istio" icon="network-wired">
+    Service mesh configuration: VirtualServices, DestinationRules, Gateways, ServiceEntries, and more.
+
+    **Maven artifact:** `io.fabric8:istio-client`
+  </Card>
+  <Card title="Chaos Mesh" icon="bug">
+    Chaos engineering experiments: PodChaos, NetworkChaos, IOChaos, StressChaos, and other fault injection types.
+
+    **Maven artifact:** `io.fabric8:chaosmesh-client`
+  </Card>
+  <Card title="Volcano" icon="volcano">
+    Batch scheduling for AI/ML and big-data workloads: Jobs, Queues, PodGroups, and Commands.
+
+    **Maven artifact:** `io.fabric8:volcano-client`
+  </Card>
+  <Card title="Open Cluster Management" icon="server">
+    Multi-cluster management: ManagedClusters, ManifestWorks, Placements, and PlacementDecisions.
+
+    **Maven artifact:** `io.fabric8:open-cluster-management-client`
+  </Card>
+  <Card title="Cert-Manager" icon="shield-check">
+    TLS certificate automation: Certificates, CertificateRequests, Issuers, ClusterIssuers, and Orders.
+
+    **Maven artifact:** `io.fabric8:certmanager-client`
+  </Card>
+  <Card title="Vertical Pod Autoscaler" icon="chart-line">
+    Automatic CPU and memory resource recommendation and enforcement via VerticalPodAutoscaler objects.
+
+    **Maven artifact:** `io.fabric8:verticalpodautoscaler-client`
+  </Card>
+  <Card title="Volume Snapshot" icon="database">
+    CSI volume snapshot lifecycle: VolumeSnapshots, VolumeSnapshotContents, and VolumeSnapshotClasses.
+
+    **Maven artifact:** `io.fabric8:volumesnapshot-client`
+  </Card>
+</CardGroup>
+
+## Adding an extension to your project
+
+Each extension is an independent Maven artifact. Add only the extensions you need alongside the core client:
+
+<CodeGroup>
+  ```xml Maven (pom.xml)
+  <dependencies>
+    <!-- Core Kubernetes client -->
+    <dependency>
+      <groupId>io.fabric8</groupId>
+      <artifactId>kubernetes-client</artifactId>
+      <version>${fabric8.version}</version>
+    </dependency>
+
+    <!-- Add any extensions you need -->
+    <dependency>
+      <groupId>io.fabric8</groupId>
+      <artifactId>knative-client</artifactId>
+      <version>${fabric8.version}</version>
+    </dependency>
+
+    <dependency>
+      <groupId>io.fabric8</groupId>
+      <artifactId>tekton-client</artifactId>
+      <version>${fabric8.version}</version>
+    </dependency>
+  </dependencies>
+  ```
+
+  ```kotlin Gradle (build.gradle.kts)
+  dependencies {
+      implementation("io.fabric8:kubernetes-client:${fabric8Version}")
+      implementation("io.fabric8:knative-client:${fabric8Version}")
+      implementation("io.fabric8:tekton-client:${fabric8Version}")
+  }
+  ```
+</CodeGroup>
+
+<Note>
+  All Fabric8 modules share the same version number. Set a single `fabric8.version` property (or `fabric8Version` Gradle variable) and apply it consistently across all `io.fabric8` dependencies.
+</Note>
+
+## Extension module structure
+
+Every extension follows the same internal Maven module layout:
+
+| Sub-module | Purpose |
+|---|---|
+| `<name>-model` | Generated Java model classes for the extension's CRDs |
+| `<name>-client` | Typed client interface and its default implementation |
+| `<name>-tests` | Unit tests using the Kubernetes mock server |
+| `<name>-examples` | Runnable example programs |
+
+The client module depends on the model module, so adding only `<name>-client` to your project's classpath transitively pulls in the model classes automatically.

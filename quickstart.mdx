@@ -1,80 +1,316 @@
 ---
 title: "Quickstart"
-description: "Start building awesome documentation in minutes"
+description: "Get a working Fabric8 Kubernetes Client in under 5 minutes — create a client, list pods, deploy a workload, and clean up."
 ---
 
-## Get started in three steps
+This guide walks you through the most common operations using the Fabric8 Kubernetes Client. By the end you will have a client connected to your cluster, pods listed, a Deployment created, and resources deleted.
 
-Get your documentation site running locally and make your first customization.
+<Note>
+  The client auto-configures from your kubeconfig (`~/.kube/config`), a mounted service account token (when running inside a Pod), environment variables, or system properties — in that order of precedence. No manual configuration is required for most setups.
+</Note>
 
-### Step 1: Set up your local environment
+## Prerequisites
 
-<AccordionGroup>
-  <Accordion icon="copy" title="Clone your docs locally">
-    During the onboarding process, you created a GitHub repository with your docs content if you didn't already have one. You can find a link to this repository in your [dashboard](https://dashboard.mintlify.com).
-    
-    To clone the repository locally so that you can make and preview changes to your docs, follow the [Cloning a repository](https://docs.github.com/en/repositories/creating-and-managing-repositories/cloning-a-repository) guide in the GitHub docs.
-  </Accordion>
-  <Accordion icon="rectangle-terminal" title="Start the preview server">
-    1. Install the Mintlify CLI: `npm i -g mint`
-    2. Navigate to your docs directory and run: `mint dev`
-    3. Open `http://localhost:3000` to see your docs live!
-    
-    <Tip>Your preview updates automatically as you edit files.</Tip>
-  </Accordion>
-</AccordionGroup>
+- Java 11 or later
+- A running Kubernetes cluster accessible via `kubectl` (minikube, kind, or a remote cluster)
+- Maven or Gradle build tool
 
-### Step 2: Deploy your changes
+## Steps
 
-<AccordionGroup>
-  <Accordion icon="github" title="Install our GitHub app">
-    Install the Mintlify GitHub app from your [dashboard](https://dashboard.mintlify.com/settings/organization/github-app).
-    
-    Our GitHub app automatically deploys your changes to your docs site, so you don't need to manage deployments yourself.
-</Accordion>
-<Accordion icon="palette" title="Update your site name and colors">
-    For a first change, let's update the name and colors of your docs site.
+<Steps>
 
-    1. Open `docs.json` in your editor.
-    2. Change the `"name"` field to your project name.
-    3. Update the `"colors"` to match your brand.
-    4. Save and see your changes instantly at `http://localhost:3000`.
+<Step title="Add the dependency">
 
-    <Tip>Try changing the primary color to see an immediate difference!</Tip>
-  </Accordion>
-</AccordionGroup>
+Add `kubernetes-client` to your build. This brings in the Vert.x HTTP client implementation by default.
 
-### Step 3: Go live
+<CodeGroup>
 
-<Accordion icon="rocket" title="Publish your docs">
-  1. Commit and push your changes.
-  2. Your docs will update and be live in moments!
-</Accordion>
+```xml Maven
+<dependency>
+  <groupId>io.fabric8</groupId>
+  <artifactId>kubernetes-client</artifactId>
+  <version>7.0.0</version>
+</dependency>
+```
+
+```groovy Gradle
+implementation 'io.fabric8:kubernetes-client:7.0.0'
+```
+
+</CodeGroup>
+
+Check [Maven Central](https://search.maven.org/search?q=g:io.fabric8%20a:kubernetes-client) for the latest released version. See [Installation](/installation) for BOM usage, the API/impl split, and alternative HTTP clients.
+
+</Step>
+
+<Step title="Create a client">
+
+The simplest way to obtain a client is with `KubernetesClientBuilder`. The client is `AutoCloseable`, so use a try-with-resources block to ensure it shuts down cleanly.
+
+```java
+import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.client.KubernetesClientBuilder;
+
+try (KubernetesClient client = new KubernetesClientBuilder().build()) {
+    System.out.println("Connected to: " + client.getMasterUrl());
+    System.out.println("Namespace: " + client.getNamespace());
+}
+```
+
+If you need to target a specific cluster or provide credentials explicitly, use `ConfigBuilder`:
+
+```java
+import io.fabric8.kubernetes.client.Config;
+import io.fabric8.kubernetes.client.ConfigBuilder;
+import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.client.KubernetesClientBuilder;
+
+Config config = new ConfigBuilder()
+    .withMasterUrl("https://my-cluster.example.com")
+    .withOauthToken("my-token")
+    .build();
+
+try (KubernetesClient client = new KubernetesClientBuilder().withConfig(config).build()) {
+    // use the client
+}
+```
+
+For a full list of configuration options, see [Client Configuration](/concepts/client-configuration).
+
+</Step>
+
+<Step title="List pods">
+
+The DSL follows a consistent fluent pattern: resource type → namespace scope → operation.
+
+```java
+import io.fabric8.kubernetes.api.model.Pod;
+import io.fabric8.kubernetes.api.model.PodList;
+import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.client.KubernetesClientBuilder;
+
+try (KubernetesClient client = new KubernetesClientBuilder().build()) {
+
+    // List all pods in a specific namespace
+    PodList pods = client.pods().inNamespace("default").list();
+    pods.getItems().forEach(pod ->
+        System.out.println(pod.getMetadata().getName())
+    );
+
+    // List pods across all namespaces
+    client.pods().inAnyNamespace().list().getItems()
+        .forEach(pod -> System.out.println(
+            pod.getMetadata().getNamespace() + "/" + pod.getMetadata().getName()
+        ));
+
+    // Filter by label
+    client.pods()
+        .inNamespace("default")
+        .withLabel("app", "nginx")
+        .list()
+        .getItems()
+        .forEach(pod -> System.out.println(pod.getMetadata().getName()));
+
+    // Get a single pod by name
+    Pod pod = client.pods().inNamespace("default").withName("my-pod").get();
+    if (pod != null) {
+        System.out.println("Phase: " + pod.getStatus().getPhase());
+    }
+}
+```
+
+<Note>
+  The same `inNamespace()`, `inAnyNamespace()`, `withName()`, and `withLabel()` modifiers work on every resource type — Services, Deployments, ConfigMaps, and so on.
+</Note>
+
+</Step>
+
+<Step title="Create a Deployment">
+
+Use the fluent builder API to construct any Kubernetes resource and apply it to the cluster. The example below is drawn directly from the `DeploymentExamples` sample in the repository.
+
+```java
+import io.fabric8.kubernetes.api.model.apps.Deployment;
+import io.fabric8.kubernetes.api.model.apps.DeploymentBuilder;
+import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.client.KubernetesClientBuilder;
+
+try (KubernetesClient client = new KubernetesClientBuilder().build()) {
+
+    Deployment deployment = new DeploymentBuilder()
+        .withNewMetadata()
+            .withName("nginx")
+            .withNamespace("default")
+        .endMetadata()
+        .withNewSpec()
+            .withReplicas(1)
+            .withNewSelector()
+                .addToMatchLabels("app", "nginx")
+            .endSelector()
+            .withNewTemplate()
+                .withNewMetadata()
+                    .addToLabels("app", "nginx")
+                .endMetadata()
+                .withNewSpec()
+                    .addNewContainer()
+                        .withName("nginx")
+                        .withImage("nginx:latest")
+                        .addNewPort()
+                            .withContainerPort(80)
+                        .endPort()
+                    .endContainer()
+                .endSpec()
+            .endTemplate()
+        .endSpec()
+        .build();
+
+    deployment = client.apps().deployments()
+        .inNamespace("default")
+        .resource(deployment)
+        .create();
+
+    System.out.println("Created deployment: " + deployment.getMetadata().getName());
+
+    // Scale to 3 replicas
+    client.apps().deployments()
+        .inNamespace("default")
+        .withName("nginx")
+        .scale(3);
+}
+```
+
+You can also load a resource directly from a YAML file or stream instead of building it in code:
+
+```java
+// From a file path
+client.load("/path/to/deployment.yaml").create();
+
+// From a classpath resource
+client.load(getClass().getResourceAsStream("/deployment.yaml")).create();
+```
+
+</Step>
+
+<Step title="Delete a resource">
+
+Delete by name, by label selector, or by passing a resource object you already hold:
+
+```java
+import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.client.KubernetesClientBuilder;
+
+try (KubernetesClient client = new KubernetesClientBuilder().build()) {
+
+    // Delete a Deployment by name
+    client.apps().deployments()
+        .inNamespace("default")
+        .withName("nginx")
+        .delete();
+
+    // Delete a Pod by name
+    client.pods()
+        .inNamespace("default")
+        .withName("my-pod")
+        .delete();
+
+    // Delete all pods with a label
+    client.pods()
+        .inNamespace("default")
+        .withLabel("app", "nginx")
+        .delete();
+
+    // Delete a resource object you already hold
+    // (works with any resource type)
+    client.resource(deployment).delete();
+}
+```
+
+</Step>
+
+</Steps>
+
+## Complete example
+
+The following self-contained program creates a namespace, deploys nginx, and then cleans up:
+
+```java
+import io.fabric8.kubernetes.api.model.Namespace;
+import io.fabric8.kubernetes.api.model.NamespaceBuilder;
+import io.fabric8.kubernetes.api.model.apps.Deployment;
+import io.fabric8.kubernetes.api.model.apps.DeploymentBuilder;
+import io.fabric8.kubernetes.client.KubernetesClient;
+import io.fabric8.kubernetes.client.KubernetesClientBuilder;
+
+public class QuickstartExample {
+
+    public static void main(String[] args) {
+        try (KubernetesClient client = new KubernetesClientBuilder().build()) {
+
+            // 1. Create a namespace
+            Namespace ns = new NamespaceBuilder()
+                .withNewMetadata().withName("fabric8-quickstart").endMetadata()
+                .build();
+            client.namespaces().resource(ns).create();
+            System.out.println("Namespace created.");
+
+            // 2. Deploy nginx
+            Deployment deployment = new DeploymentBuilder()
+                .withNewMetadata()
+                    .withName("nginx")
+                    .withNamespace("fabric8-quickstart")
+                .endMetadata()
+                .withNewSpec()
+                    .withReplicas(1)
+                    .withNewSelector()
+                        .addToMatchLabels("app", "nginx")
+                    .endSelector()
+                    .withNewTemplate()
+                        .withNewMetadata()
+                            .addToLabels("app", "nginx")
+                        .endMetadata()
+                        .withNewSpec()
+                            .addNewContainer()
+                                .withName("nginx")
+                                .withImage("nginx:latest")
+                                .addNewPort().withContainerPort(80).endPort()
+                            .endContainer()
+                        .endSpec()
+                    .endTemplate()
+                .endSpec()
+                .build();
+
+            client.apps().deployments()
+                .inNamespace("fabric8-quickstart")
+                .resource(deployment)
+                .create();
+            System.out.println("Deployment created.");
+
+            // 3. List pods (may be empty until the pod is scheduled)
+            client.pods().inNamespace("fabric8-quickstart").list()
+                .getItems()
+                .forEach(p -> System.out.println("Pod: " + p.getMetadata().getName()));
+
+            // 4. Clean up
+            client.namespaces().withName("fabric8-quickstart").delete();
+            System.out.println("Namespace deleted.");
+        }
+    }
+}
+```
 
 ## Next steps
 
-Now that you have your docs running, explore these key features:
-
 <CardGroup cols={2}>
-
-<Card title="Write Content" icon="pen-to-square" href="/essentials/markdown">
-  Learn MDX syntax and start writing your documentation.
-</Card>
-
-<Card title="Customize style" icon="palette" href="/essentials/settings">
-  Make your docs match your brand perfectly.
-</Card>
-
-<Card title="Add code examples" icon="square-code" href="/essentials/code">
-  Include syntax-highlighted code blocks.
-</Card>
-
-<Card title="API documentation" icon="code" href="/api-reference/introduction">
-  Auto-generate API docs from OpenAPI specs.
-</Card>
-
+  <Card title="Installation" icon="download" href="/installation">
+    BOM usage, API/impl split, and switching HTTP clients
+  </Card>
+  <Card title="Client Configuration" icon="sliders" href="/concepts/client-configuration">
+    Kubeconfig, TLS, proxies, timeouts, and impersonation
+  </Card>
+  <Card title="DSL Overview" icon="wand-magic-sparkles" href="/concepts/dsl-overview">
+    Full reference for the fluent API patterns
+  </Card>
+  <Card title="Custom Resources" icon="puzzle-piece" href="/resources/custom-resources">
+    Type-safe and typeless access to your own CRDs
+  </Card>
 </CardGroup>
-
-<Note>
-  **Need help?** See our [full documentation](https://mintlify.com/docs) or join our [community](https://mintlify.com/community).
-</Note>

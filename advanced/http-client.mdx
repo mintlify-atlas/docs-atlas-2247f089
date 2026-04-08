@@ -1,0 +1,386 @@
+---
+title: "HTTP Client Configuration"
+description: "Configure the pluggable HTTP client SPI, switch implementations, tune timeouts and connection pools, and set up TLS and proxy settings."
+---
+
+Fabric8 Kubernetes Client uses a **Service Provider Interface (SPI)** for its HTTP layer. This means you can swap the underlying HTTP implementation without changing any client code. The implementation is discovered at runtime from the classpath using `java.util.ServiceLoader`.
+
+## Available Implementations
+
+<Tabs>
+  <Tab title="Vert.x (default)">
+    **Vert.x** is the default HTTP client since Fabric8 v7.0. It uses a non-blocking, event-loop model with a small, fixed worker pool sized proportionally to available CPU cores, making it very efficient for high-concurrency workloads such as many simultaneous informers or watches.
+
+    ```xml
+    <!-- Included automatically via kubernetes-client -->
+    <dependency>
+        <groupId>io.fabric8</groupId>
+        <artifactId>kubernetes-httpclient-vertx</artifactId>
+    </dependency>
+    ```
+
+    **Threading model:** A small event-loop thread pool (typically 2× CPU cores) handles all I/O. Regardless of how many watches or informers are active, the same threads are reused.
+  </Tab>
+  <Tab title="OkHttp">
+    **OkHttp** was the default in Fabric8 v6 and earlier. It maintains a thread pool and dedicates 2 threads per active WebSocket connection, so memory and thread usage scales with the number of watches.
+
+    <CodeGroup>
+    ```xml Maven
+    <dependency>
+        <groupId>io.fabric8</groupId>
+        <artifactId>kubernetes-client</artifactId>
+        <version>${fabric8.version}</version>
+        <exclusions>
+            <exclusion>
+                <groupId>io.fabric8</groupId>
+                <artifactId>kubernetes-httpclient-vertx</artifactId>
+            </exclusion>
+        </exclusions>
+    </dependency>
+    <dependency>
+        <groupId>io.fabric8</groupId>
+        <artifactId>kubernetes-httpclient-okhttp</artifactId>
+        <version>${fabric8.version}</version>
+    </dependency>
+    ```
+
+    ```groovy Gradle
+    dependencies {
+        implementation("io.fabric8:kubernetes-client:${fabric8Version}") {
+            exclude group: "io.fabric8", module: "kubernetes-httpclient-vertx"
+        }
+        runtimeOnly("io.fabric8:kubernetes-httpclient-okhttp:${fabric8Version}")
+    }
+    ```
+    </CodeGroup>
+
+    **Threading model:** Per-client thread pool for task execution. 2 threads are allocated per WebSocket connection. A large number of concurrent informers will result in a proportionally large number of threads.
+  </Tab>
+  <Tab title="Jetty">
+    **Jetty** provides a high-performance, NIO-based HTTP/2-capable client. Like Vert.x it uses a small shared worker pool.
+
+    <CodeGroup>
+    ```xml Maven
+    <dependency>
+        <groupId>io.fabric8</groupId>
+        <artifactId>kubernetes-client</artifactId>
+        <version>${fabric8.version}</version>
+        <exclusions>
+            <exclusion>
+                <groupId>io.fabric8</groupId>
+                <artifactId>kubernetes-httpclient-vertx</artifactId>
+            </exclusion>
+        </exclusions>
+    </dependency>
+    <dependency>
+        <groupId>io.fabric8</groupId>
+        <artifactId>kubernetes-httpclient-jetty</artifactId>
+        <version>${fabric8.version}</version>
+    </dependency>
+    ```
+
+    ```groovy Gradle
+    dependencies {
+        implementation("io.fabric8:kubernetes-client:${fabric8Version}") {
+            exclude group: "io.fabric8", module: "kubernetes-httpclient-vertx"
+        }
+        runtimeOnly("io.fabric8:kubernetes-httpclient-jetty:${fabric8Version}")
+    }
+    ```
+    </CodeGroup>
+
+    **Threading model:** Shared NIO selector threads plus a bounded worker pool. The same threads are reused regardless of the number of concurrent watches.
+  </Tab>
+  <Tab title="JDK">
+    **JDK HttpClient** (Java 11+) requires no extra dependencies and uses Java's built-in `java.net.http.HttpClient`. It is the lightest-weight option but may have lower throughput than Vert.x or Jetty.
+
+    <CodeGroup>
+    ```xml Maven
+    <dependency>
+        <groupId>io.fabric8</groupId>
+        <artifactId>kubernetes-client</artifactId>
+        <version>${fabric8.version}</version>
+        <exclusions>
+            <exclusion>
+                <groupId>io.fabric8</groupId>
+                <artifactId>kubernetes-httpclient-vertx</artifactId>
+            </exclusion>
+        </exclusions>
+    </dependency>
+    <dependency>
+        <groupId>io.fabric8</groupId>
+        <artifactId>kubernetes-httpclient-jdk</artifactId>
+        <version>${fabric8.version}</version>
+    </dependency>
+    ```
+
+    ```groovy Gradle
+    dependencies {
+        implementation("io.fabric8:kubernetes-client:${fabric8Version}") {
+            exclude group: "io.fabric8", module: "kubernetes-httpclient-vertx"
+        }
+        runtimeOnly("io.fabric8:kubernetes-httpclient-jdk:${fabric8Version}")
+    }
+    ```
+    </CodeGroup>
+
+    **Threading model:** JDK-managed thread pool, typically sized by available processors. Selector and coordinator threads are shared across all concurrent operations.
+  </Tab>
+</Tabs>
+
+<Note>
+If you see `"No HttpClient implementation found"` at runtime, it means no implementation JAR is on the classpath. Add one of the four artifacts above.
+</Note>
+
+---
+
+## Threading Model Comparison
+
+| Implementation | Default for | Thread model | Scales with watches? |
+|----------------|-------------|-------------|----------------------|
+| Vert.x | v7+ | Event-loop, 2× CPU threads | No — fixed pool |
+| OkHttp | v6 and earlier | Per-client pool + 2 per WebSocket | Yes — 2 threads/watch |
+| Jetty | Optional | NIO selector + bounded worker | No — fixed pool |
+| JDK HttpClient | Optional | JDK-managed | No — fixed pool |
+
+For applications with many simultaneous watches or informers, Vert.x, Jetty, or JDK HttpClient are preferable to OkHttp because their thread count does not grow with connection count.
+
+---
+
+## Connection and Request Timeouts
+
+Timeouts can be set globally via system properties, environment variables, or programmatically through `ConfigBuilder`:
+
+```java
+Config config = new ConfigBuilder()
+    .withMasterUrl("https://my-cluster:6443")
+    .withConnectionTimeout(10_000)   // ms, 0 = no timeout
+    .withRequestTimeout(30_000)      // ms for read/response timeout
+    .build();
+
+KubernetesClient client = new KubernetesClientBuilder()
+    .withConfig(config)
+    .build();
+```
+
+The corresponding system properties (all values in milliseconds):
+
+| System Property | Environment Variable | Default |
+|-----------------|----------------------|---------|
+| `kubernetes.connection.timeout` | `KUBERNETES_CONNECTION_TIMEOUT` | `10000` |
+| `kubernetes.request.timeout` | `KUBERNETES_REQUEST_TIMEOUT` | `10000` |
+| `kubernetes.upload.connection.timeout` | `KUBERNETES_UPLOAD_CONNECTION_TIMEOUT` | `10000` |
+| `kubernetes.upload.request.timeout` | `KUBERNETES_UPLOAD_REQUEST_TIMEOUT` | `120000` |
+| `kubernetes.websocket.timeout` | `KUBERNETES_WEBSOCKET_TIMEOUT` | `5000` |
+
+---
+
+## Retry Configuration
+
+The client automatically retries failed requests with exponential backoff. By default it retries up to 10 times with a 100 ms initial interval.
+
+```java
+Config config = new ConfigBuilder()
+    .withRequestRetryBackoffLimit(5)       // max retries, -1 = infinite
+    .withRequestRetryBackoffInterval(200)  // initial backoff in ms
+    .build();
+```
+
+| System Property | Environment Variable | Default |
+|-----------------|----------------------|---------|
+| `kubernetes.request.retry.backoffLimit` | `KUBERNETES_REQUEST_RETRY_BACKOFFLIMIT` | `10` |
+| `kubernetes.request.retry.backoffInterval` | `KUBERNETES_REQUEST_RETRY_BACKOFFINTERVAL` | `100` ms |
+
+<Tip>
+When writing tests that assert error responses, disable retries to speed up test execution:
+
+```java
+client.getConfiguration().setRequestRetryBackoffLimit(0);
+```
+</Tip>
+
+---
+
+## Custom Thread Pool
+
+The Fabric8 client maintains an internal task thread pool (defaulting to a cached, unbounded pool) for dispatching watcher and informer callbacks, and for WebSocket stream handling. You can supply your own:
+
+```java
+ExecutorService customPool = Executors.newFixedThreadPool(
+    Runtime.getRuntime().availableProcessors() * 2
+);
+
+KubernetesClient client = new KubernetesClientBuilder()
+    .withExecutor(customPool)
+    .build();
+```
+
+Or provide a supplier so each client instance creates its own pool:
+
+```java
+KubernetesClient client = new KubernetesClientBuilder()
+    .withExecutorSupplier(() -> Executors.newCachedThreadPool())
+    .build();
+```
+
+<Warning>
+Constraining the task thread pool too aggressively will cause event processing queues to build up. Use a cached (unbounded) pool unless you have profiled your exact workload.
+</Warning>
+
+---
+
+## Proxy Configuration
+
+Proxy settings are loaded from the following sources in decreasing order of precedence:
+
+1. `ConfigBuilder.withHttpProxy()` / `ConfigBuilder.withHttpsProxy()`
+2. Cluster's `proxy-url` in `~/.kube/config`
+3. System properties or environment variables
+
+### Via ConfigBuilder
+
+```java
+Config config = new ConfigBuilder()
+    .withHttpProxy("http://proxy.example.com:8080")
+    .withHttpsProxy("https://proxy.example.com:8443")
+    .withNoProxy("localhost", ".internal.example.com")
+    .build();
+```
+
+### Via System Properties or Environment Variables
+
+```bash
+# HTTP proxy for plain HTTP API servers
+export HTTP_PROXY=http://proxy.example.com:8080
+
+# HTTPS proxy for HTTPS API servers (most clusters)
+export HTTPS_PROXY=https://proxy.example.com:8443
+
+# Bypass proxy for these suffixes (no wildcards — use leading dot for domain suffix)
+export NO_PROXY=localhost,127.0.0.1,.internal.example.com
+```
+
+`http`, `https`, and `socks5` proxy schemes are supported.
+
+<Warning>
+`NO_PROXY` does not support wildcard characters (`*`). Use a leading dot (`.example.com`) to match a domain and all its subdomains.
+</Warning>
+
+---
+
+## TLS Configuration
+
+### Trusting Custom CA Certificates
+
+When your Kubernetes API server uses a certificate signed by a private CA:
+
+```java
+Config config = new ConfigBuilder()
+    .withCaCertFile("/path/to/ca.crt")
+    // or inline PEM data (base64-encoded):
+    // .withCaCertData("LS0tLS1CRUdJTi...")
+    .build();
+```
+
+To disable all certificate verification (not recommended for production):
+
+```java
+Config config = new ConfigBuilder()
+    .withTrustCerts(true)
+    .build();
+```
+
+### Client Certificate Authentication
+
+For mutual TLS (mTLS), supply both the client certificate and private key:
+
+```java
+Config config = new ConfigBuilder()
+    .withClientCertFile("/path/to/client.crt")
+    .withClientKeyFile("/path/to/client.key")
+    // optional key passphrase:
+    // .withClientKeyPassphrase("passphrase")
+    // key algorithm (default RSA):
+    // .withClientKeyAlgo("EC")
+    .build();
+```
+
+### Keystores and Truststores
+
+If your certificates are in JKS or PKCS12 keystores:
+
+```java
+Config config = new ConfigBuilder()
+    // truststore — for verifying the server certificate
+    .withTrustStoreFile("/path/to/truststore.jks")
+    .withTrustStorePassphrase("truststore-password")
+    // keystore — for the client certificate
+    .withKeyStoreFile("/path/to/keystore.jks")
+    .withKeyStorePassphrase("keystore-password")
+    .build();
+```
+
+The corresponding system properties:
+
+| Property | Environment Variable |
+|----------|----------------------|
+| `kubernetes.truststore.file` | `KUBERNETES_TRUSTSTORE_FILE` |
+| `kubernetes.truststore.passphrase` | `KUBERNETES_TRUSTSTORE_PASSPHRASE` |
+| `kubernetes.keystore.file` | `KUBERNETES_KEYSTORE_FILE` |
+| `kubernetes.keystore.passphrase` | `KUBERNETES_KEYSTORE_PASSPHRASE` |
+
+### TLS Versions
+
+By default the client negotiates `TLSv1.2` and `TLSv1.3`. To restrict or extend the allowed versions:
+
+```java
+Config config = new ConfigBuilder()
+    .withTlsVersions(TlsVersion.TLS_1_3)
+    .build();
+```
+
+Or via system property:
+
+```bash
+kubernetes.tls.versions=TLSv1.2,TLSv1.3
+```
+
+---
+
+## Concurrency Limits
+
+Limit the number of simultaneous outbound connections to prevent overloading the API server:
+
+```java
+Config config = new ConfigBuilder()
+    .withMaxConcurrentRequests(64)        // total across all hosts
+    .withMaxConcurrentRequestsPerHost(5)  // per API server host
+    .build();
+```
+
+| System Property | Environment Variable | Default |
+|-----------------|----------------------|---------|
+| `kubernetes.max.concurrent.requests` | `KUBERNETES_MAX_CONCURRENT_REQUESTS` | `64` |
+| `kubernetes.max.concurrent.requests.per.host` | `KUBERNETES_MAX_CONCURRENT_REQUESTS_PER_HOST` | `5` |
+
+---
+
+## Using the BOM for Dependency Alignment
+
+If your project already includes a transitive dependency on Fabric8 (for example via Spring Cloud), import the BOM to align all module versions:
+
+```xml
+<dependencyManagement>
+    <dependencies>
+        <dependency>
+            <groupId>io.fabric8</groupId>
+            <artifactId>kubernetes-client-bom</artifactId>
+            <version>${fabric8.version}</version>
+            <scope>import</scope>
+            <type>pom</type>
+        </dependency>
+    </dependencies>
+</dependencyManagement>
+```
+
+This ensures a single consistent version of `kubernetes-client-api`, `kubernetes-client`, and all `kubernetes-httpclient-*` modules.

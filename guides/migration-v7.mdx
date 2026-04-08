@@ -1,0 +1,552 @@
+---
+title: "Migrating to v7"
+description: "A complete guide to breaking changes and required code updates when upgrading from Fabric8 Kubernetes Client v6.x to v7.x."
+---
+
+The v7 release includes several breaking changes that modernize the client's internals and clean up long-standing deprecated APIs. This guide covers every change and how to update your code.
+
+<Note>
+  If you encounter problems following these instructions, open an issue in the [GitHub repository](https://github.com/fabric8io/kubernetes-client/issues). Your feedback helps improve the migration experience for everyone.
+</Note>
+
+## Migration workflow
+
+<Steps>
+  <Step title="Upgrade Java to 11+">
+    Ensure your project builds and runs on Java 11 or later before upgrading the client.
+  </Step>
+  <Step title="Update the dependency version">
+    Bump `io.fabric8:kubernetes-client` (or `openshift-client`) to `7.x` in your build file. Use the BOM to align all transitive Fabric8 dependencies.
+  </Step>
+  <Step title="Switch or remove OkHttp">
+    Vert.x is now the default HTTP client. Decide whether to keep OkHttp or migrate to Vert.x, then update your dependencies accordingly.
+  </Step>
+  <Step title="Remove Bouncy Castle">
+    Delete any explicit Bouncy Castle dependency from your build — it is no longer needed.
+  </Step>
+  <Step title="Update model imports">
+    Fix any compile errors caused by moved or renamed packages and removed artifacts.
+  </Step>
+  <Step title="Update test infrastructure">
+    Replace OkHttp mock server classes with the new Vert.x-based equivalents.
+  </Step>
+  <Step title="Address removals and deprecations">
+    Replace removed APIs (`SupportTestingClient`, `OpenShiftMockServer`, Service Catalog) with their documented replacements.
+  </Step>
+</Steps>
+
+---
+
+## Java 11 minimum requirement
+
+<Warning>
+  **Breaking change.** Fabric8 Kubernetes Client v7 requires Java 11 or later. Java 8 is no longer supported.
+</Warning>
+
+Java 8 reached end-of-life for most vendors many years ago. Starting with v7.0.0 you must use Java 11+ to build and run applications that depend on this client. Using the latest Java LTS release is always encouraged.
+
+**What to do:** Update your `JAVA_HOME`, Maven `source`/`target` compiler settings, and any CI/CD pipeline configurations to target Java 11+.
+
+---
+
+## Vert.x as the default HTTP client
+
+<Warning>
+  **Breaking change.** OkHttp is no longer the default HTTP client. Vert.x is now included as the default transitive dependency.
+</Warning>
+
+`io.fabric8:kubernetes-client` and `io.fabric8:openshift-client` now pull in `io.fabric8:kubernetes-httpclient-vertx` transitively instead of OkHttp.
+
+### Keeping OkHttp
+
+If you want to continue using OkHttp, add an explicit dependency on `kubernetes-httpclient-okhttp` and exclude the Vert.x implementation to avoid having both on the classpath:
+
+<CodeGroup>
+
+```xml Maven (pom.xml)
+<dependency>
+  <groupId>io.fabric8</groupId>
+  <artifactId>kubernetes-client</artifactId>
+  <version>${fabric8.version}</version>
+  <exclusions>
+    <exclusion> <!-- [!code ++] -->
+      <groupId>io.fabric8</groupId> <!-- [!code ++] -->
+      <artifactId>kubernetes-httpclient-vertx</artifactId> <!-- [!code ++] -->
+    </exclusion> <!-- [!code ++] -->
+  </exclusions>
+</dependency>
+
+<!-- [!code ++] -->
+<dependency>
+  <groupId>io.fabric8</groupId> <!-- [!code ++] -->
+  <artifactId>kubernetes-httpclient-okhttp</artifactId> <!-- [!code ++] -->
+  <version>${fabric8.version}</version> <!-- [!code ++] -->
+</dependency> <!-- [!code ++] -->
+```
+
+```groovy Gradle (build.gradle)
+dependencies {
+    implementation("io.fabric8:kubernetes-client:${fabric8Version}") {
+        exclude group: "io.fabric8", module: "kubernetes-httpclient-vertx" // [!code ++]
+    }
+    runtimeOnly("io.fabric8:kubernetes-httpclient-okhttp:${fabric8Version}") // [!code ++]
+}
+```
+
+</CodeGroup>
+
+### Switching to Vert.x (recommended)
+
+No dependency changes are needed — Vert.x is already included. Remove any explicit OkHttp httpclient dependency you may have declared:
+
+```xml
+<!-- Remove this if you declared it explicitly -->
+<dependency> <!-- [!code --] -->
+  <groupId>io.fabric8</groupId> <!-- [!code --] -->
+  <artifactId>kubernetes-httpclient-okhttp</artifactId> <!-- [!code --] -->
+</dependency> <!-- [!code --] -->
+```
+
+---
+
+## Bouncy Castle no longer needed
+
+<Warning>
+  **Breaking change (dependency removal).** Remove Bouncy Castle from your project dependencies.
+</Warning>
+
+In prior versions, Bouncy Castle was an optional dependency required for Elliptic Curve (EC) key support. The client now relies on the standard Java security provider, which handles all key scenarios without any additional library.
+
+```xml
+<!-- Remove Bouncy Castle — it is no longer needed -->
+<dependency> <!-- [!code --] -->
+  <groupId>org.bouncycastle</groupId> <!-- [!code --] -->
+  <artifactId>bcpkix-jdk15on</artifactId> <!-- [!code --] -->
+</dependency> <!-- [!code --] -->
+```
+
+---
+
+## Default Pod readiness wait timeout changed to 0
+
+<Warning>
+  **Breaking change.** The default timeout for `waitUntilReady` on Pods has changed from 5 seconds to 0 seconds (no timeout).
+</Warning>
+
+Previously, operations such as `getLog()` would implicitly wait up to 5 seconds for the Pod to become ready. This caused problems with Pods that had init containers, which can never report ready during the init phase.
+
+The new behavior makes readiness waiting opt-in. If you relied on the previous 5-second default, add an explicit timeout:
+
+```java
+// Before — implicit 5-second readiness wait
+client.pods().withName(podName).getLog(); // [!code --]
+
+// After — opt in explicitly with withReadyWaitTimeout
+client.pods().withName(podName).withReadyWaitTimeout(5000).getLog(); // [!code ++]
+```
+
+---
+
+## Config changes
+
+### `getKubeconfigFilename` renamed to `getKubeconfigFilenames`
+
+<Warning>
+  **Breaking change.** The `Config#getKubeconfigFilename()` method has been renamed and its return type changed.
+</Warning>
+
+The `Config` class has been refactored to support multiple kubeconfig files (matching the behavior of `kubectl` with a colon-separated `KUBECONFIG` environment variable).
+
+```java
+// Before
+String path = config.getKubeconfigFilename(); // [!code --]
+
+// After — returns a collection of paths
+Collection<String> paths = config.getKubeconfigFilenames(); // [!code ++]
+```
+
+See the Kubernetes documentation on [organizing cluster access using kubeconfig files](https://kubernetes.io/docs/concepts/configuration/organize-cluster-access-kubeconfig/) for background.
+
+---
+
+## Model changes
+
+### `kubernetes-model` artifact removed
+
+<Warning>
+  **Breaking change.** The `io.fabric8:kubernetes-model` Maven artifact no longer exists.
+</Warning>
+
+This artifact was only an aggregator with no distinct purpose. Replace it with one of the following:
+
+```xml
+<!-- Before -->
+<dependency> <!-- [!code --] -->
+  <groupId>io.fabric8</groupId> <!-- [!code --] -->
+  <artifactId>kubernetes-model</artifactId> <!-- [!code --] -->
+</dependency> <!-- [!code --] -->
+
+<!-- After — choose the appropriate replacement -->
+<dependency> <!-- [!code ++] -->
+  <groupId>io.fabric8</groupId> <!-- [!code ++] -->
+  <artifactId>kubernetes-client-api</artifactId> <!-- [!code ++] -->
+</dependency> <!-- [!code ++] -->
+<!-- or, for the full uberjar -->
+<dependency> <!-- [!code ++] -->
+  <groupId>io.fabric8</groupId> <!-- [!code ++] -->
+  <artifactId>kubernetes-openshift-uberjar</artifactId> <!-- [!code ++] -->
+</dependency> <!-- [!code ++] -->
+```
+
+### Moved packages
+
+The following API groups have moved to different modules:
+
+| API group | New module |
+|---|---|
+| `io.openshift.helm` | `openshift-model-miscellaneous` |
+| `io.openshift.network` | `openshift-model-miscellaneous` |
+
+### Service Catalog removed (`operator.openshift.io`)
+
+<Warning>
+  **Breaking change.** The `operator.openshift.io` model types and DSL entry points have been removed.
+</Warning>
+
+The Service Catalog APIs were deprecated in OpenShift 4.1 and the upstream project was archived in May 2022. All related model classes and client DSL methods have been removed.
+
+### OpenShift network types removed (`network.openshift.io`)
+
+<Warning>
+  **Breaking change.** Several OpenShift SDN-only types have been removed.
+</Warning>
+
+The following DSL entry points and types have been removed (they only applied to the legacy OpenShift SDN):
+
+| Removed type | DSL method |
+|---|---|
+| `ClusterNetwork` | `OpenShiftClient.clusterNetworks()` |
+| `EgressNetworkPolicy` | `OpenShiftClient.egressNetworkPolicies()` |
+| `HostSubnet` | `OpenShiftClient.hostSubnets()` |
+| `NetNamespace` | `OpenShiftClient.netNamespaces()` |
+
+Several types have also been **moved** to new modules:
+
+| Type | New module |
+|---|---|
+| `Config` (imageregistry operator) | `openshift-model-operator` |
+| `EgressRouter` | `openshift-model-operator` |
+| `HelmChartRepository` | `openshift-model-miscellaneous` |
+| `OperatorPKI` | `openshift-model-operator` |
+| `ProjectHelmChartRepository` | `openshift-model-miscellaneous` |
+
+### Renamed: `clusterautoscaling` → `autoscaling`
+
+<Warning>
+  **Breaking change.** The OpenShift cluster autoscaling module, package, and DSL entry point have been renamed.
+</Warning>
+
+```java
+// Before
+import io.fabric8.openshift.api.model.clusterautoscaling.*; // [!code --]
+client.clusterAutoscaling()... // [!code --]
+
+// After
+import io.fabric8.openshift.api.model.autoscaling.*; // [!code ++]
+client.openShiftAutoscaling()... // [!code ++]
+```
+
+Maven artifact renamed from `openshift-model-clusterautoscaling` to `openshift-model-autoscaling`.
+
+### Renamed: `machineconfig` → `machineconfiguration`
+
+<Warning>
+  **Breaking change.** The OpenShift machine config module and package have been renamed.
+</Warning>
+
+```java
+// Before
+import io.fabric8.openshift.api.model.machineconfig.*; // [!code --]
+
+// After
+import io.fabric8.openshift.api.model.machineconfiguration.*; // [!code ++]
+```
+
+Maven artifact renamed from `openshift-model-machineconfig` to `openshift-model-machineconfiguration`. The DSL entry point `OpenShiftClient.machineConfigurations()` is unchanged.
+
+### Cert Manager extension
+
+<Warning>
+  **Breaking change.** Alpha and Beta Cert Manager model modules have been removed.
+</Warning>
+
+The following modules are no longer published:
+
+- `io.fabric8:cert-manager-model-v1alpha2`
+- `io.fabric8:cert-manager-model-v1alpha3`
+- `io.fabric8:cert-manager-model-v1beta1`
+
+The stable v1 module has been renamed:
+
+```xml
+<!-- Before -->
+<artifactId>cert-manager-model-v1</artifactId> <!-- [!code --] -->
+
+<!-- After -->
+<artifactId>cert-manager-model</artifactId> <!-- [!code ++] -->
+```
+
+### Istio extension
+
+<Warning>
+  **Breaking change.** Multiple Istio model modules have been merged into one. Package paths have changed.
+</Warning>
+
+All Istio model modules are now merged into `io.fabric8:istio-model`. The v1alpha3 and v1beta1 packages from the old split modules are included. Many classes have also moved to a nested `api` package following the upstream Go types structure.
+
+New package paths include:
+
+- `io.fabric8.istio.api.api.networking.v1alpha3`
+- `io.fabric8.istio.api.api.networking.v1beta1`
+- `io.fabric8.istio.api.api.security.v1alpha1`
+- `io.fabric8.istio.api.api.security.v1beta1`
+- `io.fabric8.istio.api.api.telemetry.v1alpha1`
+
+### Open Cluster Management extension
+
+<Warning>
+  **Breaking change.** All OCM model modules have been merged into `io.fabric8:open-cluster-management`. Many packages have moved or been removed.
+</Warning>
+
+<Accordion title="Full Open Cluster Management package mapping">
+
+| Old package | New package |
+|---|---|
+| `io.fabric8.openclustermanagement.api.model.agent.v1` | `io.fabric8.openclustermanagement.api.model.agent.v1` |
+| `io.fabric8.openclustermanagement.api.model.app.k8s.v1beta1` | Removed |
+| `io.fabric8.openclustermanagement.api.model.multicloudoperatorssubscription.apps.helmrelease.v1` | Removed |
+| `io.fabric8.openclustermanagement.api.model.multicloudoperatorssubscription.apps.placementrule.v1` | `io.fabric8.openclustermanagement.api.model.apps.v1` |
+| `io.fabric8.openclustermanagement.api.model.multicloudoperatorschannel.apps.v1` | `io.fabric8.openclustermanagement.api.model.apps.v1` |
+| `io.fabric8.openclustermanagement.api.model.cluster.v1` | `io.fabric8.openclustermanagement.api.model.cluster.v1` |
+| `io.fabric8.openclustermanagement.api.model.cluster.v1alpha1` | `io.fabric8.openclustermanagement.api.model.cluster.v1alpha1` |
+| `io.fabric8.openclustermanagement.api.model.cluster.v1beta1` | `io.fabric8.openclustermanagement.api.model.cluster.v1beta1` |
+| `io.fabric8.openclustermanagement.api.model.discovery.v1alpha1` | `io.fabric8.openclustermanagement.api.model.discovery.v1alpha1` |
+| `io.fabric8.openclustermanagement.api.model.multiclusterobservabilityoperator.apps.v1beta1` | `io.fabric8.openclustermanagement.api.model.observability.v1beta1` |
+| `io.fabric8.openclustermanagement.api.model.multiclusterobservabilityoperator.apps.v1beta2` | `io.fabric8.openclustermanagement.api.model.observability.v1beta2` |
+| `io.fabric8.openclustermanagement.api.model.multiclusterobservabilityoperator.shared` | `io.fabric8.openclustermanagement.api.model.shared` |
+| `io.fabric8.openclustermanagement.api.model.multiclusterhub.operator.v1` | `io.fabric8.openclustermanagement.api.model.operator.v1` |
+| `io.fabric8.openclustermanagement.api.model.operator.v1` | `io.fabric8.openclustermanagement.api.model.operator.v1` |
+| `io.fabric8.openclustermanagement.api.model.multicloudintegration.apps.v1beta1` | Removed |
+| `io.fabric8.openclustermanagement.api.model.multicloudoperatorsplacementrule.apps.v1` | `io.fabric8.openclustermanagement.api.model.apps.v1` |
+| `io.fabric8.openclustermanagement.api.model.governancepolicypropagator.policy.v1` | `io.fabric8.openclustermanagement.api.model.policy.v1` |
+| `io.fabric8.openclustermanagement.api.model.governancepolicypropagator.policy.v1beta1` | `io.fabric8.openclustermanagement.api.model.policy.v1beta1` |
+| `io.fabric8.openclustermanagement.api.model.searchoperator.v1alpha1` | Removed |
+
+</Accordion>
+
+The following DSL entry points have also been removed from `open-cluster-management-client`:
+
+- `OpenClusterManagementAppsAPIGroupClient.helmReleases()`
+- `OpenClusterManagementAppsAPIGroupClient.applications()`
+- `OpenClusterManagementAppsAPIGroupClient.gitOpsClusters()`
+- `OpenClusterManagementSearchAPIGroupDSL.searchCustomizations()`
+- `OpenClusterManagementSearchAPIGroupDSL.searchOperators()`
+
+### Open Virtual Network (OVN) extension
+
+<Warning>
+  **Breaking change.** OVN artifact IDs have been renamed.
+</Warning>
+
+| Old artifact | New artifact |
+|---|---|
+| `io.fabric8:open-virtual-networking` | `io.fabric8:ovn` |
+| `io.fabric8:open-virtual-networking-client` | `io.fabric8:ovn-client` |
+| `io.fabric8:open-virtual-networking-model-v1` | `io.fabric8:ovn-model` |
+
+### Tekton extension
+
+<Warning>
+  **Breaking change.** All Tekton model modules have been merged into `io.fabric8:tekton-model` and packages have moved.
+</Warning>
+
+<Accordion title="Full Tekton package mapping">
+
+| Old package | New package |
+|---|---|
+| `io.fabric8.tekton.pipeline.v1` | `io.fabric8.tekton.v1` |
+| `io.fabric8.tekton.pipeline.v1alpha1` | `io.fabric8.tekton.v1alpha1` |
+| `io.fabric8.tekton.pipeline.v1beta1` | `io.fabric8.tekton.v1beta1` |
+| `io.fabric8.tekton.v1.internal.pipeline.pkg.apis.config` | `io.fabric8.tekton.pipeline.pkg.apis.config` |
+| `io.fabric8.tekton.v1.internal.pipeline.pkg.apis.pipeline.pod` | `io.fabric8.tekton.pod` |
+| `io.fabric8.tekton.v1alpha1.internal.pipeline.pkg.apis.pipeline.pod` | `io.fabric8.tekton.pod` |
+| `io.fabric8.tekton.v1alpha1.internal.pipeline.pkg.apis.pipeline.v1beta1` | `io.fabric8.tekton.v1beta1` |
+| `io.fabric8.tekton.v1beta1.internal.pipeline.pkg.apis.config` | `io.fabric8.tekton.pipeline.pkg.apis.config` |
+| `io.fabric8.tekton.v1beta1.internal.pipeline.pkg.apis.pipeline.pod` | `io.fabric8.tekton.pod` |
+| `io.fabric8.tekton.v1beta1.internal.pipeline.pkg.apis.resource.v1alpha1` | `io.fabric8.tekton.v1alpha1` |
+| `io.fabric8.tekton.v1beta1.internal.pipeline.pkg.apis.run.v1beta1` | `io.fabric8.tekton.v1beta1` |
+| `io.fabric8.tekton.v1beta1.internal.pipeline.pkg.result` | `io.fabric8.tekton.pipeline.pkg.result` |
+
+</Accordion>
+
+### Vertical Pod Autoscaler extension
+
+<Warning>
+  **Breaking change.** The VPA module and package have been renamed.
+</Warning>
+
+```java
+// Before
+import io.fabric8.verticalpodautoscaler.api.model.*; // [!code --]
+
+// After
+import io.fabric8.autoscaling.api.model.v1.*; // [!code ++]
+```
+
+Maven artifact renamed from `verticalpodautoscaler-model-v1` to `verticalpodautoscaler-model`.
+
+### OpenShift Template `objects` field type change
+
+<Warning>
+  **Breaking change.** The `objects` field on OpenShift `Template` has changed from `List<HasMetadata>` to `List<Object>`.
+</Warning>
+
+The field can contain any Kubernetes resource, not exclusively `HasMetadata` instances. Objects are deserialized as `KubernetesResource` (which may be `AnyType`, `RawExtension`, or `GenericKubernetesResource`). Update any code that casts directly to `HasMetadata`:
+
+```java
+// Before
+List<HasMetadata> objects = template.getObjects(); // [!code --]
+HasMetadata first = objects.get(0); // [!code --]
+
+// After — check the type before casting
+List<Object> objects = template.getObjects(); // [!code ++]
+if (objects.get(0) instanceof HasMetadata hasMetadata) { // [!code ++]
+    // use hasMetadata // [!code ++]
+} // [!code ++]
+```
+
+---
+
+## CRD Generator annotation processor
+
+### `@PrinterColumn` format changed to enum
+
+<Warning>
+  **Breaking change.** The `format` attribute of `@PrinterColumn` has changed from `String` to the `PrinterColumnFormat` enum.
+</Warning>
+
+```java
+// Before
+@PrinterColumn(format = "date") // [!code --]
+
+// After
+@PrinterColumn(format = PrinterColumnFormat.DATE) // [!code ++]
+```
+
+---
+
+## MockWebServer is now Vert.x-based
+
+<Warning>
+  **Breaking change.** `MockWebServer` no longer depends on OkHttp. All OkHttp classes used in test code must be replaced.
+</Warning>
+
+The `io.fabric8:mockwebserver` module has been rewritten on top of Vert.x. The OkHttp and Okio classes that were previously re-exported by MockWebServer are no longer available. Replace them with the new equivalents from the `io.fabric8.mockwebserver` package:
+
+| OkHttp class | New class |
+|---|---|
+| `okhttp3.Headers` | `io.fabric8.mockwebserver.http.Headers` |
+| `okhttp3.HttpUrl` | `io.fabric8.mockwebserver.http.HttpUrl` |
+| `okhttp3.MediaType` | `io.fabric8.mockwebserver.http.MediaType` |
+| `okhttp3.Protocol` | `io.fabric8.mockwebserver.vertx.Protocol` |
+| `okhttp3.Response` | `io.fabric8.mockwebserver.http.Response` |
+| `okhttp3.WebSocket` | `io.fabric8.mockwebserver.http.WebSocket` |
+| `okhttp3.WebSocketListener` | `io.fabric8.mockwebserver.http.WebSocketListener` |
+| `okhttp3.mockwebserver.Dispatcher` | `io.fabric8.mockwebserver.http.Dispatcher` |
+| `okhttp3.mockwebserver.MockResponse` | `io.fabric8.mockwebserver.http.MockResponse` |
+| `okhttp3.mockwebserver.MockWebServer` | `io.fabric8.mockwebserver.MockWebServer` |
+| `okhttp3.mockwebserver.QueueDispatcher` | `io.fabric8.mockwebserver.http.QueueDispatcher` |
+| `okhttp3.mockwebserver.RecordedRequest` | `io.fabric8.mockwebserver.http.RecordedRequest` |
+| `okio.Buffer` | `io.fabric8.mockwebserver.http.Buffer` |
+| `okio.ByteString` | `io.fabric8.mockwebserver.http.ByteString` |
+
+### Self-signed TLS certificates
+
+The MockWebServer now generates a fresh self-signed certificate each time it starts, instead of shipping a fixed hardcoded certificate. If your tests need access to the certificate material:
+
+```java
+// Access the generated certificate
+MockWebServer server = new MockWebServer();
+server.start();
+X509Certificate cert = server.getSelfSignedCertificate(); // [!code ++]
+```
+
+---
+
+## Deprecations and removals
+
+### Apache Felix SCR annotations removed
+
+<Warning>
+  **Breaking change.** Apache Felix SCR annotations are no longer supported for OSGi Declarative Services.
+</Warning>
+
+Fabric8 Kubernetes Client now uses official OSGi Component annotations. Replace any usage of `org.apache.felix.scr.annotations.*` with the standard `org.osgi.service.component.annotations.*` equivalents.
+
+### `OpenShiftMockServer` removed
+
+<Warning>
+  **Breaking change.** The `io.fabric8:openshift-server-mock` module and its classes have been removed.
+</Warning>
+
+```java
+// Before
+@EnableOpenShiftMockClient // [!code --]
+class MyTest {
+    OpenShiftMockServer server; // [!code --]
+}
+
+// After
+@EnableKubernetesMockClient // [!code ++]
+class MyTest {
+    KubernetesMockServer server; // [!code ++]
+}
+```
+
+### `SupportTestingClient` removed
+
+<Warning>
+  **Breaking change.** The `SupportTestingClient` interface and its `client.isSupported()` method have been removed.
+</Warning>
+
+```java
+// Before
+if (client.isSupported()) { ... } // [!code --]
+
+// After — use hasApiGroup or one of the supports() methods
+client.hasApiGroup("apps", false); // [!code ++]
+// or for OpenShift:
+openShiftClient.supportsOpenShiftAPIGroup("apps.openshift.io"); // [!code ++]
+```
+
+### Service Catalog API extension removed
+
+The Service Catalog API extension (`io.fabric8:service-catalog-client`) has been removed. The upstream project was archived in May 2022 and is no longer supported.
+
+### CRD Generator APT deprecated
+
+<Warning>
+  **Deprecation.** The `io.fabric8:crd-generator-apt` annotation processor and `io.fabric8:crd-generator-api` are deprecated and will be removed in a future release.
+</Warning>
+
+Migrate to the v2 API:
+
+```xml
+<!-- Before -->
+<artifactId>crd-generator-api</artifactId> <!-- [!code --] -->
+
+<!-- After -->
+<artifactId>crd-generator-api-v2</artifactId> <!-- [!code ++] -->
+```
+
+See the [CRD Generator documentation](https://github.com/fabric8io/kubernetes-client/blob/main/doc/CRD-generator.md) for the full replacement guide.
